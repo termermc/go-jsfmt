@@ -254,13 +254,13 @@ func (n SwitchStmt) String() string {
 type BranchStmt struct {
 	Loc
 	Type  TokenType
-	Label []byte // can be nil
+	Label *Var // can be nil
 }
 
 func (n BranchStmt) String() string {
 	s := "Stmt(" + n.Type.String()
 	if n.Label != nil {
-		s += " " + string(n.Label)
+		s += " " + n.Label.String()
 	}
 	return s + ")"
 }
@@ -293,12 +293,12 @@ func (n WithStmt) String() string {
 // LabelledStmt is a labelled statement.
 type LabelledStmt struct {
 	Loc
-	Label []byte
+	Label *Var
 	Value IStmt
 }
 
 func (n LabelledStmt) String() string {
-	return "Stmt(" + string(n.Label) + " : " + n.Value.String() + ")"
+	return "Stmt(" + n.Label.String() + " : " + n.Value.String() + ")"
 }
 
 // ThrowStmt is a throw statement.
@@ -362,12 +362,12 @@ func (alias Alias) String() string {
 // ImportAttribute is a key and value in the with clause of an import or export statement, such as type: "json".
 type ImportAttribute struct {
 	Loc
-	Key   []byte // identifier name or string literal
-	Value []byte // string literal
+	Key   *LiteralExpr // identifier name or string literal
+	Value *LiteralExpr // string literal
 }
 
 func (attr ImportAttribute) String() string {
-	return string(attr.Key) + ": " + string(attr.Value)
+	return attr.Key.String() + ": " + attr.Value.String()
 }
 
 func importAttributesString(attrs []ImportAttribute) string {
@@ -385,8 +385,8 @@ func importAttributesString(attrs []ImportAttribute) string {
 type ImportStmt struct {
 	Loc
 	List       []Alias
-	Default    []byte // can be nil
-	Module     []byte
+	Default    *Var              // can be nil
+	Module     *LiteralExpr      // string literal
 	Attributes []ImportAttribute // nil if there is no with clause
 }
 
@@ -394,7 +394,7 @@ func (n ImportStmt) String() string {
 	var s strings.Builder
 	s.WriteString("Stmt(import")
 	if n.Default != nil {
-		s.WriteString(" " + string(n.Default))
+		s.WriteString(" " + n.Default.String())
 		if n.List != nil {
 			s.WriteString(" ,")
 		}
@@ -416,7 +416,7 @@ func (n ImportStmt) String() string {
 	if n.Default != nil || n.List != nil {
 		s.WriteString(" from")
 	}
-	s.WriteString(" " + string(n.Module))
+	s.WriteString(" " + n.Module.String())
 	if n.Attributes != nil {
 		s.WriteString(" " + importAttributesString(n.Attributes))
 	}
@@ -427,7 +427,7 @@ func (n ImportStmt) String() string {
 type ExportStmt struct {
 	Loc
 	List       []Alias
-	Module     []byte // can be nil
+	Module     *LiteralExpr // string literal, can be nil
 	Default    bool
 	Decl       IExpr
 	Attributes []ImportAttribute // nil if there is no with clause
@@ -455,7 +455,7 @@ func (n ExportStmt) String() string {
 		s += " }"
 	}
 	if n.Module != nil {
-		s += " from " + string(n.Module)
+		s += " from " + n.Module.String()
 	}
 	if n.Attributes != nil {
 		s += " " + importAttributesString(n.Attributes)

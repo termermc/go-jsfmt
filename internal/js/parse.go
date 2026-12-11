@@ -121,6 +121,20 @@ func (p *Parser) tokLoc() Loc {
 	return Loc{p.start, p.end}
 }
 
+// tokVar returns the current token as an identifier node.
+func (p *Parser) tokVar() *Var {
+	return &Var{Loc: p.tokLoc(), Data: p.data}
+}
+
+// tokLit returns the current token as a literal node. Identifier names, including keywords, get IdentifierToken.
+func (p *Parser) tokLit() *LiteralExpr {
+	tt := p.tt
+	if IsIdentifierName(tt) {
+		tt = IdentifierToken
+	}
+	return &LiteralExpr{Loc: p.tokLoc(), TokenType: tt, Data: p.data}
+}
+
 // loc returns the byte range from start to the end of the last consumed token.
 func (p *Parser) loc(start int) Loc {
 	return Loc{start, p.prevEnd}
@@ -316,9 +330,9 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 	case ContinueToken, BreakToken:
 		tt := p.tt
 		p.next()
-		var label []byte
+		var label *Var
 		if !p.prevLT && p.isIdentifierReference(p.tt) {
-			label = p.data
+			label = p.tokVar()
 			p.next()
 		}
 		stmt = &BranchStmt{Type: tt, Label: label}
@@ -634,7 +648,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 				if p.tt == FunctionToken {
 					p.deflt = false
 				}
-				stmt = &LabelledStmt{Label: label, Value: p.parseStmt(true)} // allows illegal async function, generator function, let, const, or class declarations
+				stmt = &LabelledStmt{Label: &Var{Loc: labelLoc, Data: label}, Value: p.parseStmt(true)} // allows illegal async function, generator function, let, const, or class declarations
 				p.deflt = prevDeflt
 			} else {
 				// expression
@@ -733,12 +747,12 @@ func (p *Parser) parseAlias(isImport bool) (alias Alias, ok bool) {
 func (p *Parser) parseImportStmt() (importStmt ImportStmt) {
 	// assume we're passed import
 	if p.tt == StringToken {
-		importStmt.Module = p.data
+		importStmt.Module = p.tokLit()
 		p.next()
 	} else {
 		expectClause := true
 		if IsIdentifier(p.tt) || p.tt == YieldToken {
-			importStmt.Default = p.data
+			importStmt.Default = p.tokVar()
 			p.next()
 			expectClause = p.tt == CommaToken
 			if expectClause {
@@ -792,7 +806,7 @@ func (p *Parser) parseImportStmt() (importStmt ImportStmt) {
 			p.fail("import statement", StringToken)
 			return
 		}
-		importStmt.Module = p.data
+		importStmt.Module = p.tokLit()
 		p.next()
 	}
 	if p.tt == WithToken {
@@ -820,7 +834,7 @@ func (p *Parser) parseWithClause(in string) []ImportAttribute {
 			return nil
 		}
 		start := p.start
-		key := p.data
+		key := p.tokLit()
 		p.next()
 		if !p.consume(in, ColonToken) {
 			return nil
@@ -828,7 +842,7 @@ func (p *Parser) parseWithClause(in string) []ImportAttribute {
 			p.fail(in, StringToken)
 			return nil
 		}
-		value := p.data
+		value := p.tokLit()
 		p.next()
 		attrs = append(attrs, ImportAttribute{Loc: p.loc(start), Key: key, Value: value})
 		if p.tt == CommaToken {
@@ -892,7 +906,7 @@ func (p *Parser) parseExportStmt() (exportStmt ExportStmt) {
 				p.fail("export statement", StringToken)
 				return
 			}
-			exportStmt.Module = p.data
+			exportStmt.Module = p.tokLit()
 			p.next()
 			if p.tt == WithToken {
 				if exportStmt.Attributes = p.parseWithClause("export statement"); exportStmt.Attributes == nil {

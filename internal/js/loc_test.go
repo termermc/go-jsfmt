@@ -148,8 +148,26 @@ LiteralExpr "this"
 Var "#x"
 `},
 		{"import a, {b as c} from 'm' with {type: 'json'}", `ImportStmt "import a, {b as c} from 'm' with {type: 'json'}"
+Var "a"
 Alias "b as c"
+LiteralExpr "'m'"
 ImportAttribute "type: 'json'"
+LiteralExpr "type"
+LiteralExpr "'json'"
+`},
+		{"import 'side-effect'", `ImportStmt "import 'side-effect'"
+LiteralExpr "'side-effect'"
+`},
+		{"export * as ns from \"m\"", `ExportStmt "export * as ns from \"m\""
+Alias "* as ns"
+LiteralExpr "\"m\""
+`},
+		{"outer: for (;;) { break outer }", `LabelledStmt "outer: for (;;) { break outer }"
+Var "outer"
+ForStmt "for (;;) { break outer }"
+BlockStmt "{ break outer }"
+BranchStmt "break outer"
+Var "outer"
 `},
 		{"t = tag`a${b}c${d}e`", `ExprStmt "t = tag` + "`a${b}c${d}e`" + `"
 BinaryExpr "t = tag` + "`a${b}c${d}e`" + `"

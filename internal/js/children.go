@@ -28,6 +28,11 @@ func Children(n INode) []INode {
 			c = append(c, v)
 		}
 	}
+	lit := func(l *LiteralExpr) {
+		if l != nil {
+			c = append(c, l)
+		}
+	}
 	block := func(b *BlockStmt) {
 		if b != nil {
 			c = append(c, b)
@@ -85,6 +90,8 @@ func Children(n INode) []INode {
 		for _, s := range n.List {
 			stmt(s)
 		}
+	case *BranchStmt:
+		v(n.Label)
 	case *ReturnStmt:
 		expr(n.Value)
 	case *ThrowStmt:
@@ -93,6 +100,7 @@ func Children(n INode) []INode {
 		expr(n.Cond)
 		stmt(n.Body)
 	case *LabelledStmt:
+		v(n.Label)
 		stmt(n.Value)
 	case *TryStmt:
 		block(n.Body)
@@ -100,17 +108,23 @@ func Children(n INode) []INode {
 		block(n.Catch)
 		block(n.Finally)
 	case *ImportStmt:
+		v(n.Default)
 		for i := range n.List {
 			c = append(c, &n.List[i])
 		}
+		lit(n.Module)
 		for i := range n.Attributes {
 			c = append(c, &n.Attributes[i])
 		}
+	case *ImportAttribute:
+		lit(n.Key)
+		lit(n.Value)
 	case *ExportStmt:
 		for i := range n.List {
 			c = append(c, &n.List[i])
 		}
 		expr(n.Decl)
+		lit(n.Module)
 		for i := range n.Attributes {
 			c = append(c, &n.Attributes[i])
 		}
