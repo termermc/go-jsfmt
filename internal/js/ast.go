@@ -311,7 +311,8 @@ func (n ThrowStmt) String() string {
 	return "Stmt(throw " + n.Value.String() + ")"
 }
 
-// TryStmt is a try statement.
+// TryStmt is a try statement. There is no node for the catch clause: Binding and Catch are its
+// parameter and block, and both are nil when there is no catch clause. Binding is also nil for `catch {}`.
 type TryStmt struct {
 	Loc
 	Body    *BlockStmt
@@ -345,6 +346,7 @@ func (n DebuggerStmt) String() string {
 }
 
 // Alias is a name space import or import/export specifier for import/export statements.
+// The Alias has a range, but its two names do not have ranges of their own.
 type Alias struct {
 	Loc
 	Name    []byte // can be nil
@@ -668,6 +670,7 @@ func (n Params) String() string {
 }
 
 // FuncDecl is an (async) (generator) function declaration or expression.
+// As a declaration, its range includes a `;` that follows it on the same line, as in `function f() {};`.
 type FuncDecl struct {
 	Loc
 	Async     bool
@@ -778,7 +781,8 @@ func (n ClassElement) String() string {
 	return n.Field.String()
 }
 
-// ClassDecl is a class declaration.
+// ClassDecl is a class declaration or expression.
+// As a declaration, its range includes a `;` that follows it on the same line, as in `class A {};`.
 type ClassDecl struct {
 	Loc
 	Name    *Var  // can be nil

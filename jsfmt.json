@@ -1,0 +1,20 @@
+{
+  "$schema": "./jsfmt.schema.json",
+  "printWidth": 80,
+  "tabWidth": 2,
+  "useTabs": false,
+  "endOfLine": "lf",
+  "singleQuote": false,
+  "bracketSpacing": true,
+  "objectWrap": "preserve",
+  "semi": true,
+  "arrowParens": "always",
+  "trailingComma": "all",
+  "quoteProps": "as-needed",
+  "ternaryStyle": "indented",
+  "operatorPosition": "end",
+  "requirePragma": false,
+  "insertPragma": false,
+  "checkIgnorePragma": false,
+  "overrides": []
+}
