@@ -2,7 +2,6 @@ package parse
 
 import (
 	"fmt"
-	"io"
 	"unicode"
 )
 
@@ -173,44 +172,4 @@ func TrimWhitespace(b []byte) []byte {
 		}
 	}
 	return b[start:end]
-}
-
-type Indenter struct {
-	io.Writer
-	b []byte
-}
-
-func NewIndenter(w io.Writer, n int) Indenter {
-	if wi, ok := w.(Indenter); ok {
-		w = wi.Writer
-		n += len(wi.b)
-	}
-
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = ' '
-	}
-	return Indenter{
-		Writer: w,
-		b:      b,
-	}
-}
-
-func (in Indenter) Indent() int {
-	return len(in.b)
-}
-
-func (in Indenter) Write(b []byte) (int, error) {
-	n, j := 0, 0
-	for i, c := range b {
-		if c == '\n' {
-			m, _ := in.Writer.Write(b[j : i+1])
-			n += m
-			m, _ = in.Writer.Write(in.b)
-			n += m
-			j = i + 1
-		}
-	}
-	m, err := in.Writer.Write(b[j:])
-	return n + m, err
 }

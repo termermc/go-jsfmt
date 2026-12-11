@@ -168,6 +168,7 @@ const (
 	SetToken
 	StaticToken
 	TargetToken
+	UsingToken
 )
 
 // IsNumeric return true if token is numeric.
@@ -322,6 +323,7 @@ var identifierBytes = [][]byte{
 	[]byte("set"),
 	[]byte("static"),
 	[]byte("target"),
+	[]byte("using"),
 }
 
 // Bytes returns the string representation of a TokenType.

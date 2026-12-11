@@ -1,7 +1,6 @@
 package js
 
 import (
-	"bytes"
 	"errors"
 	"fmt"
 	"io"
@@ -14,8 +13,7 @@ var NestedStmtLimit = 1000
 var NestedExprLimit = 1000
 
 type Options struct {
-	WhileToFor bool
-	Inline     bool
+	Inline bool
 }
 
 // Parser is the state for the parser.
@@ -26,16 +24,16 @@ type Parser struct {
 
 	data                           []byte
 	tt                             TokenType
+	start, end                     int // byte range of the current token
+	prevEnd                        int // end of the previous significant token
 	prevLT                         bool
 	in, await, yield, deflt, retrn bool
 	assumeArrowFunc                bool
 	allowDirectivePrologue         bool
-	comments                       []IStmt
+	comments                       []Comment
 
 	stmtLevel int
 	exprLevel int
-
-	scope *Scope
 }
 
 // Parse returns a JS AST tree of.
@@ -47,37 +45,34 @@ func Parse(r *parse.Input, o Options) (*AST, error) {
 		tt:    WhitespaceToken, // trick so that next() works
 		in:    true,
 		await: true,
+		retrn: true, // allow return outside functions, as in CommonJS modules
 	}
 
 	if o.Inline {
 		p.next()
 		p.retrn = true
 		p.allowDirectivePrologue = true
-		p.enterScope(&ast.BlockStmt.Scope, true)
 		for {
 			if p.tt == ErrorToken {
 				break
 			}
 			ast.BlockStmt.List = append(ast.BlockStmt.List, p.parseStmt(true))
 		}
-		p.exitScope(nil)
 	} else {
 		// catch shebang in first line
-		var shebang []byte
 		if r.Peek(0) == '#' && r.Peek(1) == '!' {
 			r.Move(2)
 			p.l.consumeSingleLineComment() // consume till end-of-line
-			shebang = r.Shift()
+			shebang := r.Shift()
+			p.comments = append(p.comments, Comment{Loc: Loc{0, len(shebang)}, Value: shebang})
 		}
 
 		// parse JS module
 		p.next()
 		ast.BlockStmt = p.parseModule()
-
-		if 0 < len(shebang) {
-			ast.BlockStmt.List = append([]IStmt{&Comment{shebang}}, ast.BlockStmt.List...)
-		}
 	}
+	ast.BlockStmt.Loc = Loc{0, r.Len()}
+	ast.Comments = p.comments
 
 	if p.err != nil {
 		offset := p.l.r.Offset() - len(p.data)
@@ -91,6 +86,7 @@ func Parse(r *parse.Input, o Options) (*AST, error) {
 ////////////////////////////////////////////////////////////////
 
 func (p *Parser) next() {
+	p.prevEnd = p.end
 	p.prevLT = false
 	p.tt, p.data = p.l.Next()
 Loop:
@@ -101,9 +97,8 @@ Loop:
 		case LineTerminatorToken:
 			p.prevLT = true
 		case CommentToken, CommentLineTerminatorToken:
-			if 2 < len(p.data) && p.data[2] == '!' {
-				p.comments = append(p.comments, &Comment{p.data})
-			}
+			end := p.l.r.Offset()
+			p.comments = append(p.comments, Comment{Loc: Loc{end - len(p.data), end}, Value: p.data})
 			if p.tt == CommentLineTerminatorToken {
 				p.prevLT = true
 			}
@@ -111,6 +106,39 @@ Loop:
 			break Loop
 		}
 		p.tt, p.data = p.l.Next()
+	}
+	p.setTokenLoc()
+}
+
+// setTokenLoc sets the byte range of the current token, which ends at the lexer's position.
+func (p *Parser) setTokenLoc() {
+	p.end = p.l.r.Offset()
+	p.start = p.end - len(p.data)
+}
+
+// tokLoc returns the byte range of the current token.
+func (p *Parser) tokLoc() Loc {
+	return Loc{p.start, p.end}
+}
+
+// loc returns the byte range from start to the end of the last consumed token.
+func (p *Parser) loc(start int) Loc {
+	return Loc{start, p.prevEnd}
+}
+
+// locSetter is implemented by pointers to every node, through the embedded Loc.
+type locSetter interface {
+	setLoc(Loc)
+}
+
+func (l *Loc) setLoc(loc Loc) {
+	*l = loc
+}
+
+// setLoc sets the byte range of node n from start to the end of the last consumed token.
+func (p *Parser) setLoc(n INode, start int) {
+	if s, ok := n.(locSetter); ok {
+		s.setLoc(p.loc(start))
 	}
 }
 
@@ -169,69 +197,48 @@ func (p *Parser) consume(in string, tt TokenType) bool {
 	return true
 }
 
-func (p *Parser) enterScope(scope *Scope, isFunc bool) *Scope {
-	// create a new scope object and add it to the parent
-	parent := p.scope
-	p.scope = scope
-	*scope = Scope{
-		Parent: parent,
-	}
-	if isFunc {
-		scope.Func = scope
-	} else if parent != nil {
-		scope.Func = parent.Func
-	}
-	return parent
-}
-
-func (p *Parser) exitScope(parent *Scope) {
-	p.scope.HoistUndeclared()
-	p.scope = parent
-}
-
 func (p *Parser) parseModule() (module BlockStmt) {
-	p.enterScope(&module.Scope, true)
 	p.allowDirectivePrologue = true
 	for {
+		start := p.start
 		switch p.tt {
 		case ErrorToken:
-			if 0 < len(p.comments) {
-				module.List = append(p.comments, module.List...)
-				p.comments = p.comments[:0]
-			}
-			p.exitScope(nil)
 			return
 		case ImportToken:
 			p.next()
 			if p.tt == OpenParenToken {
 				// could be an import call expression
-				left := &LiteralExpr{ImportToken, []byte("import")}
+				left := &LiteralExpr{Loc: p.loc(start), TokenType: ImportToken, Data: []byte("import")}
 				p.exprLevel++
-				expr := p.parseExpressionSuffix(left, OpExpr, OpCall)
+				stmt := &ExprStmt{Value: p.parseExpressionSuffix(left, OpExpr, OpCall)}
 				p.exprLevel--
-				module.List = append(module.List, &ExprStmt{expr})
 				if !p.prevLT && p.tt == SemicolonToken {
 					p.next()
 				}
+				stmt.Loc = p.loc(start)
+				module.List = append(module.List, stmt)
 			} else if p.tt == DotToken {
 				p.next()
 				if !p.consume("import.meta expression", MetaToken) {
 					return
 				}
-				left := &ImportMetaExpr{}
+				left := &ImportMetaExpr{Loc: p.loc(start)}
 				p.exprLevel++
-				expr := p.parseExpressionSuffix(left, OpExpr, OpMember)
+				stmt := &ExprStmt{Value: p.parseExpressionSuffix(left, OpExpr, OpMember)}
 				p.exprLevel--
-				module.List = append(module.List, &ExprStmt{expr})
 				if !p.prevLT && p.tt == SemicolonToken {
 					p.next()
 				}
+				stmt.Loc = p.loc(start)
+				module.List = append(module.List, stmt)
 			} else {
 				importStmt := p.parseImportStmt()
+				importStmt.Loc = p.loc(start)
 				module.List = append(module.List, &importStmt)
 			}
 		case ExportToken:
 			exportStmt := p.parseExportStmt()
+			exportStmt.Loc = p.loc(start)
 			module.List = append(module.List, &exportStmt)
 		default:
 			module.List = append(module.List, p.parseStmt(true))
@@ -249,6 +256,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 	allowDirectivePrologue := p.allowDirectivePrologue
 	p.allowDirectivePrologue = false
 
+	start := p.start
 	switch tt := p.tt; tt {
 	case OpenBraceToken:
 		stmt = p.parseBlockStmt("block statement")
@@ -258,7 +266,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			return
 		}
 		p.next()
-		varDecl := p.parseVarDecl(tt, true)
+		varDecl := p.parseVarDecl(tt, start)
 		stmt = varDecl
 		if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
 			if tt == ConstToken {
@@ -269,10 +277,10 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			return
 		}
 	case LetToken:
-		let := p.data
+		let, letLoc := p.data, p.tokLoc()
 		p.next()
 		if allowDeclaration && (IsIdentifier(p.tt) || p.tt == YieldToken || p.tt == AwaitToken || p.tt == OpenBracketToken || p.tt == OpenBraceToken) {
-			stmt = p.parseVarDecl(tt, false)
+			stmt = p.parseVarDecl(tt, start)
 			if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
 				p.fail("let declaration")
 				return
@@ -282,7 +290,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			return
 		} else {
 			// expression
-			stmt = &ExprStmt{p.parseIdentifierExpression(OpExpr, let)}
+			stmt = &ExprStmt{Value: p.parseIdentifierExpression(OpExpr, let, letLoc)}
 			if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
 				p.fail("expression")
 				return
@@ -304,7 +312,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			p.next()
 			elseBody = p.parseStmt(false)
 		}
-		stmt = &IfStmt{cond, body, elseBody}
+		stmt = &IfStmt{Cond: cond, Body: body, Else: elseBody}
 	case ContinueToken, BreakToken:
 		tt := p.tt
 		p.next()
@@ -313,7 +321,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			label = p.data
 			p.next()
 		}
-		stmt = &BranchStmt{tt, label}
+		stmt = &BranchStmt{Type: tt, Label: label}
 	case WithToken:
 		p.next()
 		if !p.consume("with statement", OpenParenToken) {
@@ -323,9 +331,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 		if !p.consume("with statement", CloseParenToken) {
 			return
 		}
-
-		p.scope.Func.HasWith = true
-		stmt = &WithStmt{cond, p.parseStmt(false)}
+		stmt = &WithStmt{Cond: cond, Body: p.parseStmt(false)}
 	case DoToken:
 		stmt = &DoWhileStmt{}
 		p.next()
@@ -336,7 +342,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 		if !p.consume("do-while statement", OpenParenToken) {
 			return
 		}
-		stmt = &DoWhileStmt{p.parseExpression(OpExpr), body}
+		stmt = &DoWhileStmt{Cond: p.parseExpression(OpExpr), Body: body}
 		if !p.consume("do-while statement", CloseParenToken) {
 			return
 		}
@@ -349,19 +355,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 		if !p.consume("while statement", CloseParenToken) {
 			return
 		}
-		body := p.parseStmt(false)
-		if p.o.WhileToFor {
-			varDecl := &VarDecl{TokenType: VarToken, Scope: p.scope, InFor: true}
-			p.scope.Func.VarDecls = append(p.scope.Func.VarDecls, varDecl)
-
-			block, ok := body.(*BlockStmt)
-			if !ok {
-				block = &BlockStmt{List: []IStmt{body}}
-			}
-			stmt = &ForStmt{varDecl, cond, nil, block}
-		} else {
-			stmt = &WhileStmt{cond, body}
-		}
+		stmt = &WhileStmt{Cond: cond, Body: p.parseStmt(false)}
 	case ForToken:
 		p.next()
 		await := p.await && p.tt == AwaitToken
@@ -372,15 +366,40 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			return
 		}
 
-		body := &BlockStmt{}
-		parent := p.enterScope(&body.Scope, false)
-
 		var init IExpr
 		p.in = false
-		if p.tt == VarToken || p.tt == LetToken || p.tt == ConstToken {
-			tt := p.tt
-			p.next()
-			varDecl := p.parseVarDecl(tt, true)
+		declStart := p.start
+		var usingDecl, awaitUsing bool
+		if p.tt == UsingToken || p.tt == AwaitToken && p.await {
+			// using or await using declaration, or an expression starting with using or await
+			isAwait := p.tt == AwaitToken
+			if isAwait {
+				p.next()
+			}
+			if p.tt == UsingToken && (!isAwait || !p.prevLT) {
+				using, usingLoc := p.data, p.tokLoc()
+				p.next()
+				if p.atUsingBinding() && p.tt != OfToken {
+					usingDecl, awaitUsing = true, isAwait
+				} else if isAwait {
+					init = p.parseAwaitRest(declStart, OpExpr, using, usingLoc)
+				} else if await {
+					init = p.parseIdentifierExpression(OpLHS, using, usingLoc)
+				} else {
+					init = p.parseIdentifierExpression(OpExpr, using, usingLoc)
+				}
+			} else {
+				init = p.parseAwaitRest(declStart, OpExpr, nil, Loc{})
+			}
+		}
+		if usingDecl || p.tt == VarToken || p.tt == LetToken || p.tt == ConstToken {
+			tt := UsingToken
+			if !usingDecl {
+				tt = p.tt
+				p.next()
+			}
+			varDecl := p.parseVarDecl(tt, declStart)
+			varDecl.Await = awaitUsing
 			if p.err != nil {
 				return
 			} else if p.tt != SemicolonToken && (1 < len(varDecl.List) || varDecl.List[0].Default != nil) {
@@ -394,6 +413,8 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 				}
 			}
 			init = varDecl
+		} else if init != nil {
+			// already parsed an expression starting with using or await
 		} else if await {
 			init = p.parseExpression(OpLHS)
 		} else if p.tt != SemicolonToken {
@@ -403,7 +424,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 
 		isLHSExpr := isLHSExpr(init)
 		if isLHSExpr && p.tt == InToken {
-			if await {
+			if await || usingDecl {
 				p.fail("for statement", OfToken)
 				return
 			}
@@ -412,36 +433,14 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			if !p.consume("for statement", CloseParenToken) {
 				return
 			}
-			p.scope.MarkForStmt()
-			if p.tt == OpenBraceToken {
-				body.List = p.parseStmtList("")
-			} else if p.tt != SemicolonToken {
-				body.List = []IStmt{p.parseStmt(false)}
-			} else {
-				p.next()
-			}
-			if varDecl, ok := init.(*VarDecl); ok {
-				varDecl.InForInOf = true
-			}
-			stmt = &ForInStmt{init, value, body}
+			stmt = &ForInStmt{Init: init, Value: value, Body: p.parseStmt(false)}
 		} else if isLHSExpr && p.tt == OfToken {
 			p.next()
 			value := p.parseExpression(OpAssign)
 			if !p.consume("for statement", CloseParenToken) {
 				return
 			}
-			p.scope.MarkForStmt()
-			if p.tt == OpenBraceToken {
-				body.List = p.parseStmtList("")
-			} else if p.tt != SemicolonToken {
-				body.List = []IStmt{p.parseStmt(false)}
-			} else {
-				p.next()
-			}
-			if varDecl, ok := init.(*VarDecl); ok {
-				varDecl.InForInOf = true
-			}
-			stmt = &ForOfStmt{await, init, value, body}
+			stmt = &ForOfStmt{Await: await, Init: init, Value: value, Body: p.parseStmt(false)}
 		} else if p.tt == SemicolonToken {
 			var cond, post IExpr
 			if await {
@@ -461,22 +460,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			if !p.consume("for statement", CloseParenToken) {
 				return
 			}
-			p.scope.MarkForStmt()
-			if p.tt == OpenBraceToken {
-				body.List = p.parseStmtList("")
-			} else if p.tt != SemicolonToken {
-				body.List = []IStmt{p.parseStmt(false)}
-			} else {
-				p.next()
-			}
-			if init == nil {
-				varDecl := &VarDecl{TokenType: VarToken, Scope: p.scope, InFor: true}
-				p.scope.Func.VarDecls = append(p.scope.Func.VarDecls, varDecl)
-				init = varDecl
-			} else if varDecl, ok := init.(*VarDecl); ok {
-				varDecl.InFor = true
-			}
-			stmt = &ForStmt{init, cond, post, body}
+			stmt = &ForStmt{Init: init, Cond: cond, Post: post, Body: p.parseStmt(false)}
 		} else if isLHSExpr {
 			p.fail("for statement", InToken, OfToken, SemicolonToken)
 			return
@@ -484,7 +468,6 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			p.fail("for statement", SemicolonToken)
 			return
 		}
-		p.exitScope(parent)
 	case SwitchToken:
 		p.next()
 		if !p.consume("switch statement", OpenParenToken) {
@@ -501,7 +484,6 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 		}
 
 		switchStmt := &SwitchStmt{Init: init}
-		parent := p.enterScope(&switchStmt.Scope, false)
 		for {
 			if p.tt == ErrorToken {
 				p.fail("switch statement")
@@ -511,6 +493,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 				break
 			}
 
+			clauseStart := p.start
 			clause := p.tt
 			var list IExpr
 			if p.tt == CaseToken {
@@ -530,28 +513,27 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			for p.tt != CaseToken && p.tt != DefaultToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
 				stmts = append(stmts, p.parseStmt(true))
 			}
-			switchStmt.List = append(switchStmt.List, CaseClause{clause, list, stmts})
+			switchStmt.List = append(switchStmt.List, CaseClause{Loc: p.loc(clauseStart), TokenType: clause, Cond: list, List: stmts})
 		}
-		p.exitScope(parent)
 		stmt = switchStmt
 	case FunctionToken:
 		if !allowDeclaration {
 			p.fail("statement")
 			return
 		}
-		stmt = p.parseFuncDecl()
+		stmt = p.parseFunc(false, false, start)
 	case AsyncToken: // async function
-		async := p.data
+		async, asyncLoc := p.data, p.tokLoc()
 		p.next()
 		if p.tt == FunctionToken && !p.prevLT {
 			if !allowDeclaration {
 				p.fail("statement")
 				return
 			}
-			stmt = p.parseAsyncFuncDecl()
+			stmt = p.parseFunc(true, false, start)
 		} else {
 			// expression
-			stmt = &ExprStmt{p.parseAsyncExpression(OpExpr, async)}
+			stmt = &ExprStmt{Value: p.parseAsyncExpression(OpExpr, async, asyncLoc)}
 			if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
 				p.fail("expression")
 				return
@@ -562,14 +544,14 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			p.fail("statement")
 			return
 		}
-		stmt = p.parseClassDecl()
+		stmt = p.parseAnyClass(false, start)
 	case ThrowToken:
 		p.next()
 		if p.prevLT {
 			p.failMessage("unexpected newline in throw statement")
 			return
 		}
-		stmt = &ThrowStmt{p.parseExpression(OpExpr)}
+		stmt = &ThrowStmt{Value: p.parseExpression(OpExpr)}
 	case TryToken:
 		p.next()
 		body := p.parseBlockStmt("try statement")
@@ -577,17 +559,14 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 		var catch, finally *BlockStmt
 		if p.tt == CatchToken {
 			p.next()
-			catch = &BlockStmt{}
-			parent := p.enterScope(&catch.Scope, false)
 			if p.tt == OpenParenToken {
 				p.next()
-				binding = p.parseBinding(CatchDecl) // local to block scope of catch
+				binding = p.parseBinding()
 				if !p.consume("try-catch statement", CloseParenToken) {
 					return
 				}
 			}
-			catch.List = p.parseStmtList("try-catch statement")
-			p.exitScope(parent)
+			catch = p.parseBlockStmt("try-catch statement")
 		} else if p.tt != FinallyToken {
 			p.fail("try statement", CatchToken, FinallyToken)
 			return
@@ -596,7 +575,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			p.next()
 			finally = p.parseBlockStmt("try-finally statement")
 		}
-		stmt = &TryStmt{body, binding, catch, finally}
+		stmt = &TryStmt{Body: body, Binding: binding, Catch: catch, Finally: finally}
 	case DebuggerToken:
 		stmt = &DebuggerStmt{}
 		p.next()
@@ -607,28 +586,59 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 		stmt = &EmptyStmt{}
 		return
 	default:
-		if p.retrn && p.tt == ReturnToken {
+		if p.tt == AwaitToken && p.await {
+			// await expression or await using declaration
+			awaitStart := p.start
+			p.next()
+			if p.tt == UsingToken && !p.prevLT {
+				using, usingLoc := p.data, p.tokLoc()
+				p.next()
+				if allowDeclaration && p.atUsingBinding() {
+					varDecl := p.parseVarDecl(UsingToken, start)
+					varDecl.Await = true
+					stmt = varDecl
+					if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
+						p.fail("using declaration")
+						return
+					}
+					break
+				}
+				stmt = &ExprStmt{Value: p.parseAwaitRest(awaitStart, OpExpr, using, usingLoc)}
+			} else {
+				stmt = &ExprStmt{Value: p.parseAwaitRest(awaitStart, OpExpr, nil, Loc{})}
+			}
+			if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
+				p.fail("expression")
+				return
+			}
+		} else if p.retrn && p.tt == ReturnToken {
 			p.next()
 			var value IExpr
 			if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
 				value = p.parseExpression(OpExpr)
 			}
-			stmt = &ReturnStmt{value}
+			stmt = &ReturnStmt{Value: value}
 		} else if p.isIdentifierReference(p.tt) {
-			// LabelledStatement, Expression
-			label := p.data
+			// LabelledStatement, Expression, or using declaration
+			labelTT, label, labelLoc := p.tt, p.data, p.tokLoc()
 			p.next()
-			if p.tt == ColonToken {
+			if labelTT == UsingToken && allowDeclaration && p.atUsingBinding() {
+				stmt = p.parseVarDecl(UsingToken, start)
+				if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
+					p.fail("using declaration")
+					return
+				}
+			} else if p.tt == ColonToken {
 				p.next()
 				prevDeflt := p.deflt
 				if p.tt == FunctionToken {
 					p.deflt = false
 				}
-				stmt = &LabelledStmt{label, p.parseStmt(true)} // allows illegal async function, generator function, let, const, or class declarations
+				stmt = &LabelledStmt{Label: label, Value: p.parseStmt(true)} // allows illegal async function, generator function, let, const, or class declarations
 				p.deflt = prevDeflt
 			} else {
 				// expression
-				stmt = &ExprStmt{p.parseIdentifierExpression(OpExpr, label)}
+				stmt = &ExprStmt{Value: p.parseIdentifierExpression(OpExpr, label, labelLoc)}
 				if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
 					p.fail("expression")
 					return
@@ -636,12 +646,13 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 			}
 		} else {
 			// expression
-			stmt = &ExprStmt{p.parseExpression(OpExpr)}
+			stmt = &ExprStmt{Value: p.parseExpression(OpExpr)}
 			if !p.prevLT && p.tt != SemicolonToken && p.tt != CloseBraceToken && p.tt != ErrorToken {
 				p.fail("expression")
 				return
-			} else if lit, ok := stmt.(*ExprStmt).Value.(*LiteralExpr); ok && allowDirectivePrologue && lit.TokenType == StringToken && len(lit.Data) == 12 && bytes.Equal(lit.Data[1:11], []byte("use strict")) {
-				stmt = &DirectivePrologueStmt{lit.Data}
+			} else if lit, ok := stmt.(*ExprStmt).Value.(*LiteralExpr); ok && allowDirectivePrologue && lit.TokenType == StringToken {
+				// a string literal statement at the start of a body is a directive, such as "use strict"
+				stmt = &DirectivePrologueStmt{Value: lit.Data}
 				p.allowDirectivePrologue = true
 			}
 		}
@@ -649,6 +660,7 @@ func (p *Parser) parseStmt(allowDeclaration bool) (stmt IStmt) {
 	if p.tt == SemicolonToken && (!p.prevLT || endsWithSemicolon(stmt)) {
 		p.next()
 	}
+	p.setLoc(stmt, start)
 	p.stmtLevel--
 	return
 }
@@ -663,7 +675,6 @@ func endsWithSemicolon(stmt IStmt) bool {
 }
 
 func (p *Parser) parseStmtList(in string) (list []IStmt) {
-	comments := len(p.comments)
 	if !p.consume(in, OpenBraceToken) {
 		return
 	}
@@ -677,22 +688,46 @@ func (p *Parser) parseStmtList(in string) (list []IStmt) {
 		}
 		list = append(list, p.parseStmt(true))
 	}
-	if comments < len(p.comments) {
-		list2 := make([]IStmt, 0, len(p.comments)-comments+len(list))
-		list2 = append(list2, p.comments[comments:]...)
-		list2 = append(list2, list...)
-		list = list2
-		p.comments = p.comments[:comments]
-	}
 	return
 }
 
-func (p *Parser) parseBlockStmt(in string) (blockStmt *BlockStmt) {
-	blockStmt = &BlockStmt{}
-	parent := p.enterScope(&blockStmt.Scope, false)
-	blockStmt.List = p.parseStmtList(in)
-	p.exitScope(parent)
-	return
+// parseBody parses a block, such as a function body, and returns it as a value.
+func (p *Parser) parseBody(in string) BlockStmt {
+	start := p.start
+	list := p.parseStmtList(in)
+	return BlockStmt{Loc: p.loc(start), List: list}
+}
+
+func (p *Parser) parseBlockStmt(in string) *BlockStmt {
+	body := p.parseBody(in)
+	return &body
+}
+
+// parseAlias parses an import or export specifier: `name` or `name as binding`. An import specifier's
+// binding must be an identifier, an export specifier's may be any identifier name or a string literal.
+func (p *Parser) parseAlias(isImport bool) (alias Alias, ok bool) {
+	start := p.start
+	tt := p.tt
+	alias.Binding = p.data
+	p.next()
+	if p.tt == AsToken {
+		p.next()
+		if isImport && !IsIdentifier(p.tt) && p.tt != YieldToken {
+			p.fail("import statement", IdentifierToken)
+			return
+		} else if !isImport && !IsIdentifierName(p.tt) && p.tt != StringToken {
+			p.fail("export statement", IdentifierToken, StringToken)
+			return
+		}
+		alias.Name = alias.Binding
+		alias.Binding = p.data
+		p.next()
+	} else if isImport && (!IsIdentifier(tt) && tt != YieldToken || tt == StringToken) {
+		p.fail("import statement", IdentifierToken, StringToken)
+		return
+	}
+	alias.Loc = p.loc(start)
+	return alias, true
 }
 
 func (p *Parser) parseImportStmt() (importStmt ImportStmt) {
@@ -711,6 +746,7 @@ func (p *Parser) parseImportStmt() (importStmt ImportStmt) {
 			}
 		}
 		if expectClause && p.tt == MulToken {
+			start := p.start
 			star := p.data
 			p.next()
 			if !p.consume("import statement", AsToken) {
@@ -720,35 +756,22 @@ func (p *Parser) parseImportStmt() (importStmt ImportStmt) {
 				p.fail("import statement", IdentifierToken)
 				return
 			}
-			importStmt.List = []Alias{{star, p.data}}
+			binding := p.data
 			p.next()
+			importStmt.List = []Alias{{Loc: p.loc(start), Name: star, Binding: binding}}
 		} else if expectClause && p.tt == OpenBraceToken {
 			p.next()
 			importStmt.List = []Alias{}
 			for IsIdentifierName(p.tt) || p.tt == StringToken {
-				tt := p.tt
-				var name, binding []byte = nil, p.data
-				p.next()
-				if p.tt == AsToken {
-					p.next()
-					if !IsIdentifier(p.tt) && p.tt != YieldToken {
-						p.fail("import statement", IdentifierToken)
-						return
-					}
-					name = binding
-					binding = p.data
-					p.next()
-				} else if !IsIdentifier(tt) && tt != YieldToken || tt == StringToken {
-					p.fail("import statement", IdentifierToken, StringToken)
+				alias, ok := p.parseAlias(true)
+				if !ok {
 					return
 				}
-				importStmt.List = append(importStmt.List, Alias{name, binding})
+				importStmt.List = append(importStmt.List, alias)
 				if p.tt == CommaToken {
 					p.next()
-					if p.tt == CloseBraceToken {
-						importStmt.List = append(importStmt.List, Alias{})
-						break
-					}
+				} else {
+					break
 				}
 			}
 			if !p.consume("import statement", CloseBraceToken) {
@@ -796,6 +819,7 @@ func (p *Parser) parseWithClause(in string) []ImportAttribute {
 			p.fail(in, IdentifierToken, StringToken, CloseBraceToken)
 			return nil
 		}
+		start := p.start
 		key := p.data
 		p.next()
 		if !p.consume(in, ColonToken) {
@@ -804,8 +828,9 @@ func (p *Parser) parseWithClause(in string) []ImportAttribute {
 			p.fail(in, StringToken)
 			return nil
 		}
-		attrs = append(attrs, ImportAttribute{key, p.data})
+		value := p.data
 		p.next()
+		attrs = append(attrs, ImportAttribute{Loc: p.loc(start), Key: key, Value: value})
 		if p.tt == CommaToken {
 			p.next()
 		} else if p.tt != CloseBraceToken {
@@ -824,6 +849,7 @@ func (p *Parser) parseExportStmt() (exportStmt ExportStmt) {
 	p.yield, p.await, p.deflt = false, true, true
 	if p.tt == MulToken || p.tt == OpenBraceToken {
 		if p.tt == MulToken {
+			start := p.start
 			star := p.data
 			p.next()
 			if p.tt == AsToken {
@@ -832,10 +858,11 @@ func (p *Parser) parseExportStmt() (exportStmt ExportStmt) {
 					p.fail("export statement", IdentifierToken, StringToken)
 					return
 				}
-				exportStmt.List = []Alias{{star, p.data}}
+				binding := p.data
 				p.next()
+				exportStmt.List = []Alias{{Loc: p.loc(start), Name: star, Binding: binding}}
 			} else {
-				exportStmt.List = []Alias{{nil, star}}
+				exportStmt.List = []Alias{{Loc: p.loc(start), Binding: star}}
 			}
 			if p.tt != FromToken {
 				p.fail("export statement", FromToken)
@@ -844,25 +871,15 @@ func (p *Parser) parseExportStmt() (exportStmt ExportStmt) {
 		} else {
 			p.next()
 			for IsIdentifierName(p.tt) || p.tt == StringToken {
-				var name, binding []byte = nil, p.data
-				p.next()
-				if p.tt == AsToken {
-					p.next()
-					if !IsIdentifierName(p.tt) && p.tt != StringToken {
-						p.fail("export statement", IdentifierToken, StringToken)
-						return
-					}
-					name = binding
-					binding = p.data
-					p.next()
+				alias, ok := p.parseAlias(false)
+				if !ok {
+					return
 				}
-				exportStmt.List = append(exportStmt.List, Alias{name, binding})
+				exportStmt.List = append(exportStmt.List, alias)
 				if p.tt == CommaToken {
 					p.next()
-					if p.tt == CloseBraceToken {
-						exportStmt.List = append(exportStmt.List, Alias{})
-						break
-					}
+				} else {
+					break
 				}
 			}
 			if !p.consume("export statement", CloseBraceToken) {
@@ -884,38 +901,39 @@ func (p *Parser) parseExportStmt() (exportStmt ExportStmt) {
 			}
 		}
 	} else if p.tt == VarToken || p.tt == ConstToken || p.tt == LetToken {
-		tt := p.tt
+		tt, start := p.tt, p.start
 		p.next()
-		exportStmt.Decl = p.parseVarDecl(tt, false)
+		exportStmt.Decl = p.parseVarDecl(tt, start)
 	} else if p.tt == FunctionToken {
-		exportStmt.Decl = p.parseFuncDecl()
+		exportStmt.Decl = p.parseFunc(false, false, p.start)
 	} else if p.tt == AsyncToken { // async function
+		start := p.start
 		p.next()
 		if p.tt != FunctionToken || p.prevLT {
 			p.fail("export statement", FunctionToken)
 			return
 		}
-		exportStmt.Decl = p.parseAsyncFuncDecl()
+		exportStmt.Decl = p.parseFunc(true, false, start)
 	} else if p.tt == ClassToken {
-		exportStmt.Decl = p.parseClassDecl()
+		exportStmt.Decl = p.parseAnyClass(false, p.start)
 	} else if p.tt == DefaultToken {
 		exportStmt.Default = true
 		p.next()
 		if p.tt == FunctionToken {
 			// hoistable declaration
-			exportStmt.Decl = p.parseFuncDecl()
+			exportStmt.Decl = p.parseFunc(false, false, p.start)
 		} else if p.tt == AsyncToken { // async function or async arrow function
-			async := p.data
+			async, asyncLoc := p.data, p.tokLoc()
 			p.next()
 			if p.tt == FunctionToken && !p.prevLT {
 				// hoistable declaration
-				exportStmt.Decl = p.parseAsyncFuncDecl()
+				exportStmt.Decl = p.parseFunc(true, false, asyncLoc.Start)
 			} else {
 				// expression
-				exportStmt.Decl = p.parseAsyncExpression(OpAssign, async)
+				exportStmt.Decl = p.parseAsyncExpression(OpAssign, async, asyncLoc)
 			}
 		} else if p.tt == ClassToken {
-			exportStmt.Decl = p.parseClassDecl()
+			exportStmt.Decl = p.parseAnyClass(false, p.start)
 		} else {
 			exportStmt.Decl = p.parseExpression(OpAssign)
 		}
@@ -930,23 +948,16 @@ func (p *Parser) parseExportStmt() (exportStmt ExportStmt) {
 	return
 }
 
-func (p *Parser) parseVarDecl(tt TokenType, canBeHoisted bool) (varDecl *VarDecl) {
+// parseVarDecl parses the declarations after var, let or const, where start is the start of that keyword.
+func (p *Parser) parseVarDecl(tt TokenType, start int) (varDecl *VarDecl) {
 	// assume we're past var, let or const
-	varDecl = &VarDecl{
-		TokenType: tt,
-		Scope:     p.scope,
-	}
-	declType := LexicalDecl
-	if tt == VarToken {
-		declType = VariableDecl
-		if canBeHoisted {
-			p.scope.Func.VarDecls = append(p.scope.Func.VarDecls, varDecl)
-		}
-	}
+	varDecl = &VarDecl{TokenType: tt}
+	defer func() { varDecl.Loc = p.loc(start) }()
 	for {
 		// binding element, var declaration in for-in or for-of can never have a default
+		elemStart := p.start
 		var bindingElement BindingElement
-		bindingElement.Binding = p.parseBinding(declType)
+		bindingElement.Binding = p.parseBinding()
 		if p.tt == EqToken {
 			p.next()
 			bindingElement.Default = p.parseExpression(OpAssign)
@@ -955,7 +966,10 @@ func (p *Parser) parseVarDecl(tt TokenType, canBeHoisted bool) (varDecl *VarDecl
 			return
 		} else if tt == ConstToken && (p.in || !p.in && p.tt != OfToken && p.tt != InToken) {
 			p.fail("const statement", EqToken)
+		} else if tt == UsingToken && (p.in || !p.in && p.tt != OfToken) {
+			p.fail("using declaration", EqToken)
 		}
+		bindingElement.Loc = p.loc(elemStart)
 
 		varDecl.List = append(varDecl.List, bindingElement)
 		if p.tt == CommaToken {
@@ -967,8 +981,29 @@ func (p *Parser) parseVarDecl(tt TokenType, canBeHoisted bool) (varDecl *VarDecl
 	return
 }
 
+// atUsingBinding reports whether the current token, which follows `using`, starts the bindings of a
+// using declaration: an identifier on the same line. Otherwise `using` is an identifier, as in `using(x)`.
+func (p *Parser) atUsingBinding() bool {
+	return !p.prevLT && p.isIdentifierReference(p.tt)
+}
+
+// parseAwaitRest parses the rest of an await expression whose await keyword at awaitStart has been
+// consumed. If using is not nil, the identifier using at usingLoc has been consumed as its operand.
+func (p *Parser) parseAwaitRest(awaitStart int, prec OpPrec, using []byte, usingLoc Loc) IExpr {
+	var x IExpr
+	if using != nil {
+		x = p.parseExpressionSuffix(&Var{Loc: usingLoc, Data: using}, OpUnary, OpPrimary)
+	} else {
+		x = p.parseExpression(OpUnary)
+	}
+	left := &UnaryExpr{Loc: p.loc(awaitStart), Op: AwaitToken, X: x}
+	return p.parseExpressionSuffix(left, prec, OpUnary)
+}
+
 func (p *Parser) parseFuncParams(in string) (params Params) {
 	// FormalParameters
+	start := p.start
+	defer func() { params.Loc = p.loc(start) }()
 	if !p.consume(in, OpenParenToken) {
 		return
 	}
@@ -977,11 +1012,11 @@ func (p *Parser) parseFuncParams(in string) (params Params) {
 		if p.tt == EllipsisToken {
 			// binding rest element
 			p.next()
-			params.Rest = p.parseBinding(ArgumentDecl)
+			params.Rest = p.parseBinding()
 			p.consume(in, CloseParenToken)
 			return
 		}
-		params.List = append(params.List, p.parseBindingElement(ArgumentDecl))
+		params.List = append(params.List, p.parseBindingElement())
 		if p.tt != CommaToken {
 			break
 		}
@@ -992,29 +1027,11 @@ func (p *Parser) parseFuncParams(in string) (params Params) {
 		return
 	}
 	p.next()
-
-	// mark undeclared vars as arguments in `function f(a=b){var b}` where the b's are different vars
-	p.scope.MarkFuncArgs()
 	return
 }
 
-func (p *Parser) parseFuncDecl() (funcDecl *FuncDecl) {
-	return p.parseFunc(false, false)
-}
-
-func (p *Parser) parseAsyncFuncDecl() (funcDecl *FuncDecl) {
-	return p.parseFunc(true, false)
-}
-
-func (p *Parser) parseFuncExpr() (funcDecl *FuncDecl) {
-	return p.parseFunc(false, true)
-}
-
-func (p *Parser) parseAsyncFuncExpr() (funcDecl *FuncDecl) {
-	return p.parseFunc(true, true)
-}
-
-func (p *Parser) parseFunc(async, expr bool) (funcDecl *FuncDecl) {
+// parseFunc parses a function declaration or expression, where start is the start of the function or async keyword.
+func (p *Parser) parseFunc(async, expr bool, start int) (funcDecl *FuncDecl) {
 	// assume we're at function
 	p.next()
 	funcDecl = &FuncDecl{}
@@ -1023,17 +1040,8 @@ func (p *Parser) parseFunc(async, expr bool) (funcDecl *FuncDecl) {
 	if funcDecl.Generator {
 		p.next()
 	}
-	var ok bool
-	var name []byte
 	if expr && (IsIdentifier(p.tt) || p.tt == YieldToken || p.tt == AwaitToken) || !expr && p.isIdentifierReference(p.tt) {
-		name = p.data
-		if !expr {
-			funcDecl.Name, ok = p.scope.Declare(FunctionDecl, p.data)
-			if !ok {
-				p.failMessage("identifier %s has already been declared", string(p.data))
-				return
-			}
-		}
+		funcDecl.Name = &Var{Loc: p.tokLoc(), Data: p.data}
 		p.next()
 	} else if !expr && !p.deflt {
 		p.fail("function declaration", IdentifierToken)
@@ -1042,49 +1050,29 @@ func (p *Parser) parseFunc(async, expr bool) (funcDecl *FuncDecl) {
 		p.fail("function declaration", IdentifierToken, OpenParenToken)
 		return
 	}
-	parent := p.enterScope(&funcDecl.Body.Scope, true)
 	prevAwait, prevYield, prevRetrn := p.await, p.yield, p.retrn
 	p.await, p.yield, p.retrn = funcDecl.Async, funcDecl.Generator, true
 
-	if expr && name != nil {
-		funcDecl.Name, _ = p.scope.Declare(ExprDecl, name) // cannot fail
-	}
 	funcDecl.Params = p.parseFuncParams("function declaration")
 
 	prevAllowDirectivePrologue := p.allowDirectivePrologue
 	p.allowDirectivePrologue = true
-	funcDecl.Body.List = p.parseStmtList("function declaration")
+	funcDecl.Body = p.parseBody("function declaration")
 	p.allowDirectivePrologue = prevAllowDirectivePrologue
 
 	p.await, p.yield, p.retrn = prevAwait, prevYield, prevRetrn
-	p.exitScope(parent)
+	funcDecl.Loc = p.loc(start)
 	return
 }
 
-func (p *Parser) parseClassDecl() (classDecl *ClassDecl) {
-	return p.parseAnyClass(false)
-}
-
-func (p *Parser) parseClassExpr() (classDecl *ClassDecl) {
-	return p.parseAnyClass(true)
-}
-
-func (p *Parser) parseAnyClass(expr bool) (classDecl *ClassDecl) {
+// parseAnyClass parses a class declaration or expression, where start is the start of the class keyword.
+func (p *Parser) parseAnyClass(expr bool, start int) (classDecl *ClassDecl) {
 	// assume we're at class
 	p.next()
 	classDecl = &ClassDecl{}
+	defer func() { classDecl.Loc = p.loc(start) }()
 	if IsIdentifier(p.tt) || p.tt == YieldToken || p.tt == AwaitToken {
-		if !expr {
-			var ok bool
-			classDecl.Name, ok = p.scope.Declare(LexicalDecl, p.data)
-			if !ok {
-				p.failMessage("identifier %s has already been declared", string(p.data))
-				return
-			}
-		} else {
-			//classDecl.Name, ok = p.scope.Declare(ExprDecl, p.data) // classes do not register vars
-			classDecl.Name = &Var{p.data, nil, 1, ExprDecl}
-		}
+		classDecl.Name = &Var{Loc: p.tokLoc(), Data: p.data}
 		p.next()
 	} else if !expr && !p.deflt {
 		p.fail("class declaration", IdentifierToken)
@@ -1098,7 +1086,6 @@ func (p *Parser) parseAnyClass(expr bool) (classDecl *ClassDecl) {
 	if !p.consume("class declaration", OpenBraceToken) {
 		return
 	}
-	parent := p.enterScope(&classDecl.Scope, false)
 	for {
 		if p.tt == ErrorToken {
 			p.fail("class declaration")
@@ -1113,30 +1100,33 @@ func (p *Parser) parseAnyClass(expr bool) (classDecl *ClassDecl) {
 
 		classDecl.List = append(classDecl.List, p.parseClassElement())
 	}
-	p.exitScope(parent)
 	return
 }
 
-func (p *Parser) parseClassElement() ClassElement {
+func (p *Parser) parseClassElement() (elem ClassElement) {
+	start := p.start
+	defer func() { elem.Loc = p.loc(start) }()
+
 	method := &MethodDecl{}
 	var data []byte // either static, async, get, or set
+	var dataLoc Loc
 	if p.tt == StaticToken {
 		method.Static = true
-		data = p.data
+		data, dataLoc = p.data, p.tokLoc()
 		p.next()
 		if p.tt == OpenBraceToken {
 			prevYield, prevAwait, prevRetrn := p.yield, p.await, p.retrn
 			p.yield, p.await, p.retrn = false, true, false
-			elem := ClassElement{StaticBlock: p.parseBlockStmt("class static block")}
+			elem.StaticBlock = p.parseBlockStmt("class static block")
 			p.yield, p.await, p.retrn = prevYield, prevAwait, prevRetrn
-			return elem
+			return
 		}
 	}
 	if p.tt == MulToken {
 		method.Generator = true
 		p.next()
 	} else if p.tt == AsyncToken {
-		data = p.data
+		data, dataLoc = p.data, p.tokLoc()
 		p.next()
 		if !p.prevLT {
 			method.Async = true
@@ -1148,18 +1138,18 @@ func (p *Parser) parseClassElement() ClassElement {
 		}
 	} else if p.tt == GetToken {
 		method.Get = true
-		data = p.data
+		data, dataLoc = p.data, p.tokLoc()
 		p.next()
 	} else if p.tt == SetToken {
 		method.Set = true
-		data = p.data
+		data, dataLoc = p.data, p.tokLoc()
 		p.next()
 	}
 
 	isField := false
 	if data != nil && p.tt == OpenParenToken {
 		// (static) method name is: static, async, get, or set
-		method.Name.Literal = LiteralExpr{IdentifierToken, data}
+		method.Name.PropertyName = PropertyName{Loc: dataLoc, Literal: LiteralExpr{Loc: dataLoc, TokenType: IdentifierToken, Data: data}}
 		if method.Async || method.Get || method.Set {
 			method.Async = false
 			method.Get = false
@@ -1169,19 +1159,15 @@ func (p *Parser) parseClassElement() ClassElement {
 		}
 	} else if data != nil && (p.tt == EqToken || p.tt == SemicolonToken || p.tt == CloseBraceToken) {
 		// (static) field name is: static, async, get, or set
-		method.Name.Literal = LiteralExpr{IdentifierToken, data}
+		method.Name.PropertyName = PropertyName{Loc: dataLoc, Literal: LiteralExpr{Loc: dataLoc, TokenType: IdentifierToken, Data: data}}
 		if !method.Async && !method.Get && !method.Set {
 			method.Static = false
 		}
 		isField = true
 	} else {
 		if p.tt == PrivateIdentifierToken {
-			var ok bool
-			method.Name.Private, ok = p.scope.Declare(PrivateDecl, p.data)
-			if !ok {
-				p.failMessage("identifier %s has already been declared", string(p.data))
-				return ClassElement{}
-			}
+			method.Name.Private = &Var{Loc: p.tokLoc(), Data: p.data}
+			method.Name.PropertyName.Loc = p.tokLoc()
 			p.next()
 		} else {
 			method.Name.PropertyName = p.parsePropertyName("method or field definition")
@@ -1197,10 +1183,10 @@ func (p *Parser) parseClassElement() ClassElement {
 			p.next()
 			init = p.parseExpression(OpAssign)
 		}
-		return ClassElement{Field: Field{Static: method.Static, Name: method.Name, Init: init}}
+		elem.Field = Field{Loc: p.loc(start), Static: method.Static, Name: method.Name, Init: init}
+		return
 	}
 
-	parent := p.enterScope(&method.Body.Scope, true)
 	prevAwait, prevYield, prevRetrn := p.await, p.yield, p.retrn
 	p.await, p.yield, p.retrn = method.Async, method.Generator, true
 
@@ -1208,30 +1194,23 @@ func (p *Parser) parseClassElement() ClassElement {
 
 	prevAllowDirectivePrologue := p.allowDirectivePrologue
 	p.allowDirectivePrologue = true
-	method.Body.List = p.parseStmtList("method function")
+	method.Body = p.parseBody("method function")
 	p.allowDirectivePrologue = prevAllowDirectivePrologue
 
 	p.await, p.yield, p.retrn = prevAwait, prevYield, prevRetrn
-	p.exitScope(parent)
-	return ClassElement{Method: method}
+	method.Loc = p.loc(start)
+	elem.Method = method
+	return
 }
 
 func (p *Parser) parsePropertyName(in string) (propertyName PropertyName) {
+	start := p.start
 	if IsIdentifierName(p.tt) {
-		propertyName.Literal = LiteralExpr{IdentifierToken, p.data}
+		propertyName.Literal = LiteralExpr{Loc: p.tokLoc(), TokenType: IdentifierToken, Data: p.data}
 		p.next()
-	} else if p.tt == StringToken {
-		// reinterpret string as identifier or number if we can, except for empty strings
-		if isIdent := AsIdentifierName(p.data[1 : len(p.data)-1]); isIdent {
-			propertyName.Literal = LiteralExpr{IdentifierToken, p.data[1 : len(p.data)-1]}
-		} else if isNum := AsDecimalLiteral(p.data[1 : len(p.data)-1]); isNum {
-			propertyName.Literal = LiteralExpr{DecimalToken, p.data[1 : len(p.data)-1]}
-		} else {
-			propertyName.Literal = LiteralExpr{p.tt, p.data}
-		}
-		p.next()
-	} else if IsNumeric(p.tt) {
-		propertyName.Literal = LiteralExpr{p.tt, p.data}
+	} else if p.tt == StringToken || IsNumeric(p.tt) {
+		// string and numeric keys are kept as written, quotes included
+		propertyName.Literal = LiteralExpr{Loc: p.tokLoc(), TokenType: p.tt, Data: p.data}
 		p.next()
 	} else if p.tt == OpenBracketToken {
 		p.next()
@@ -1243,34 +1222,33 @@ func (p *Parser) parsePropertyName(in string) (propertyName PropertyName) {
 		p.fail(in, IdentifierToken, StringToken, NumericToken, OpenBracketToken)
 		return
 	}
+	propertyName.Loc = p.loc(start)
 	return
 }
 
-func (p *Parser) parseBindingElement(decl DeclType) (bindingElement BindingElement) {
+func (p *Parser) parseBindingElement() (bindingElement BindingElement) {
 	// BindingElement
-	bindingElement.Binding = p.parseBinding(decl)
+	start := p.start
+	bindingElement.Binding = p.parseBinding()
 	if p.tt == EqToken {
 		p.next()
 		bindingElement.Default = p.parseExpression(OpAssign)
 	}
+	bindingElement.Loc = p.loc(start)
 	return
 }
 
-func (p *Parser) parseBinding(decl DeclType) (binding IBinding) {
+func (p *Parser) parseBinding() (binding IBinding) {
 	// BindingIdentifier, BindingPattern
+	start := p.start
 	if p.isIdentifierReference(p.tt) {
-		var ok bool
-		binding, ok = p.scope.Declare(decl, p.data)
-		if !ok {
-			p.failMessage("identifier %s has already been declared", string(p.data))
-			return
-		}
+		binding = &Var{Loc: p.tokLoc(), Data: p.data}
 		p.next()
 	} else if p.tt == OpenBracketToken {
 		p.next()
 		array := BindingArray{}
 		if p.tt == CommaToken {
-			array.List = append(array.List, BindingElement{})
+			array.List = append(array.List, BindingElement{Loc: Loc{p.start, p.start}})
 		}
 		last := 0
 		for p.tt != CloseBracketToken {
@@ -1278,13 +1256,13 @@ func (p *Parser) parseBinding(decl DeclType) (binding IBinding) {
 			for p.tt == CommaToken {
 				p.next()
 				if p.tt == CommaToken {
-					array.List = append(array.List, BindingElement{})
+					array.List = append(array.List, BindingElement{Loc: Loc{p.start, p.start}})
 				}
 			}
 			// binding rest element
 			if p.tt == EllipsisToken {
 				p.next()
-				array.Rest = p.parseBinding(decl)
+				array.Rest = p.parseBinding()
 				if p.tt != CloseBracketToken {
 					p.fail("array binding pattern", CloseBracketToken)
 					return
@@ -1295,7 +1273,7 @@ func (p *Parser) parseBinding(decl DeclType) (binding IBinding) {
 				break
 			}
 
-			array.List = append(array.List, p.parseBindingElement(decl))
+			array.List = append(array.List, p.parseBindingElement())
 			last = len(array.List)
 
 			if p.tt != CommaToken && p.tt != CloseBracketToken {
@@ -1304,6 +1282,7 @@ func (p *Parser) parseBinding(decl DeclType) (binding IBinding) {
 			}
 		}
 		p.next() // always CloseBracketToken
+		array.Loc = p.loc(start)
 		binding = &array
 	} else if p.tt == OpenBraceToken {
 		p.next()
@@ -1316,12 +1295,7 @@ func (p *Parser) parseBinding(decl DeclType) (binding IBinding) {
 					p.fail("object binding pattern", IdentifierToken)
 					return
 				}
-				var ok bool
-				object.Rest, ok = p.scope.Declare(decl, p.data)
-				if !ok {
-					p.failMessage("identifier %s has already been declared", string(p.data))
-					return
-				}
+				object.Rest = &Var{Loc: p.tokLoc(), Data: p.data}
 				p.next()
 				if p.tt != CloseBraceToken {
 					p.fail("object binding pattern", CloseBraceToken)
@@ -1330,28 +1304,25 @@ func (p *Parser) parseBinding(decl DeclType) (binding IBinding) {
 				break
 			}
 
+			itemStart := p.start
 			item := BindingObjectItem{}
 			if p.isIdentifierReference(p.tt) {
-				name := p.data
-				item.Key = &PropertyName{LiteralExpr{IdentifierToken, p.data}, nil}
+				name, nameLoc := p.data, p.tokLoc()
+				item.Key = &PropertyName{Loc: nameLoc, Literal: LiteralExpr{Loc: nameLoc, TokenType: IdentifierToken, Data: name}}
 				p.next()
 				if p.tt == ColonToken {
 					// property name + : + binding element
 					p.next()
-					item.Value = p.parseBindingElement(decl)
+					item.Value = p.parseBindingElement()
 				} else {
 					// single name binding
-					var ok bool
-					item.Key.Literal.Data = parse.Copy(item.Key.Literal.Data) // copy so that renaming doesn't rename the key
-					item.Value.Binding, ok = p.scope.Declare(decl, name)
-					if !ok {
-						p.failMessage("identifier %s has already been declared", string(name))
-						return
-					}
+					item.Shorthand = true
+					item.Value.Binding = &Var{Loc: nameLoc, Data: name}
 					if p.tt == EqToken {
 						p.next()
 						item.Value.Default = p.parseExpression(OpAssign)
 					}
+					item.Value.Loc = p.loc(itemStart)
 				}
 			} else {
 				propertyName := p.parsePropertyName("object binding pattern")
@@ -1359,8 +1330,9 @@ func (p *Parser) parseBinding(decl DeclType) (binding IBinding) {
 				if !p.consume("object binding pattern", ColonToken) {
 					return
 				}
-				item.Value = p.parseBindingElement(decl)
+				item.Value = p.parseBindingElement()
 			}
+			item.Loc = p.loc(itemStart)
 			object.List = append(object.List, item)
 
 			if p.tt == CommaToken {
@@ -1371,6 +1343,7 @@ func (p *Parser) parseBinding(decl DeclType) (binding IBinding) {
 			}
 		}
 		p.next() // always CloseBracketToken
+		object.Loc = p.loc(start)
 		binding = &object
 	} else {
 		p.fail("binding")
@@ -1381,6 +1354,8 @@ func (p *Parser) parseBinding(decl DeclType) (binding IBinding) {
 
 func (p *Parser) parseArrayLiteral() (array ArrayExpr) {
 	// assume we're on [
+	start := p.start
+	defer func() { array.Loc = p.loc(start) }()
 	p.next()
 	prevComma := true
 	for {
@@ -1392,16 +1367,18 @@ func (p *Parser) parseArrayLiteral() (array ArrayExpr) {
 			break
 		} else if p.tt == CommaToken {
 			if prevComma {
-				array.List = append(array.List, Element{})
+				array.List = append(array.List, Element{Loc: Loc{p.start, p.start}})
 			}
 			prevComma = true
 			p.next()
 		} else {
+			elemStart := p.start
 			spread := p.tt == EllipsisToken
 			if spread {
 				p.next()
 			}
-			array.List = append(array.List, Element{p.parseAssignExprOrParam(), spread})
+			value := p.parseAssignExprOrParam()
+			array.List = append(array.List, Element{Loc: p.loc(elemStart), Value: value, Spread: spread})
 			prevComma = false
 			if spread && p.tt != CloseBracketToken {
 				p.assumeArrowFunc = false
@@ -1413,6 +1390,8 @@ func (p *Parser) parseArrayLiteral() (array ArrayExpr) {
 
 func (p *Parser) parseObjectLiteral() (object ObjectExpr) {
 	// assume we're on {
+	start := p.start
+	defer func() { object.Loc = p.loc(start) }()
 	p.next()
 	for {
 		if p.tt == ErrorToken {
@@ -1423,6 +1402,7 @@ func (p *Parser) parseObjectLiteral() (object ObjectExpr) {
 			break
 		}
 
+		propStart := p.start
 		property := Property{}
 		if p.tt == EllipsisToken {
 			p.next()
@@ -1434,12 +1414,13 @@ func (p *Parser) parseObjectLiteral() (object ObjectExpr) {
 		} else {
 			// try to parse as MethodDefinition, otherwise fall back to PropertyName:AssignExpr or IdentifierReference
 			var data []byte
+			var dataLoc Loc
 			method := MethodDecl{}
 			if p.tt == MulToken {
 				p.next()
 				method.Generator = true
 			} else if p.tt == AsyncToken {
-				data = p.data
+				data, dataLoc = p.data, p.tokLoc()
 				p.next()
 				if !p.prevLT {
 					method.Async = true
@@ -1449,22 +1430,22 @@ func (p *Parser) parseObjectLiteral() (object ObjectExpr) {
 						data = nil
 					}
 				} else {
-					method.Name.Literal = LiteralExpr{IdentifierToken, data}
+					method.Name.PropertyName = PropertyName{Loc: dataLoc, Literal: LiteralExpr{Loc: dataLoc, TokenType: IdentifierToken, Data: data}}
 					data = nil
 				}
 			} else if p.tt == GetToken {
-				data = p.data
+				data, dataLoc = p.data, p.tokLoc()
 				p.next()
 				method.Get = true
 			} else if p.tt == SetToken {
-				data = p.data
+				data, dataLoc = p.data, p.tokLoc()
 				p.next()
 				method.Set = true
 			}
 
 			// PropertyName
 			if data != nil && !method.Generator && (p.tt == EqToken || p.tt == CommaToken || p.tt == CloseBraceToken || p.tt == ColonToken || p.tt == OpenParenToken) {
-				method.Name.Literal = LiteralExpr{IdentifierToken, data}
+				method.Name.PropertyName = PropertyName{Loc: dataLoc, Literal: LiteralExpr{Loc: dataLoc, TokenType: IdentifierToken, Data: data}}
 				method.Async = false
 				method.Get = false
 				method.Set = false
@@ -1477,16 +1458,15 @@ func (p *Parser) parseObjectLiteral() (object ObjectExpr) {
 
 			if p.tt == OpenParenToken {
 				// MethodDefinition
-				parent := p.enterScope(&method.Body.Scope, true)
 				prevAwait, prevYield, prevRetrn := p.await, p.yield, p.retrn
 				p.await, p.yield, p.retrn = method.Async, method.Generator, true
 				p.assumeArrowFunc = false
 
 				method.Params = p.parseFuncParams("method definition")
-				method.Body.List = p.parseStmtList("method definition")
+				method.Body = p.parseBody("method definition")
 
 				p.await, p.yield, p.retrn = prevAwait, prevYield, prevRetrn
-				p.exitScope(parent)
+				method.Loc = p.loc(propStart)
 				property.Value = &method
 			} else if p.tt == ColonToken {
 				// PropertyName : AssignmentExpression
@@ -1498,19 +1478,9 @@ func (p *Parser) parseObjectLiteral() (object ObjectExpr) {
 				return
 			} else {
 				// IdentifierReference (= AssignmentExpression)?
-				name := method.Name.Literal.Data
-				method.Name.Literal.Data = parse.Copy(method.Name.Literal.Data) // copy so that renaming doesn't rename the key
-				property.Name = &method.Name.PropertyName                       // set key explicitly so after renaming the original is still known
-				if p.assumeArrowFunc {
-					var ok bool
-					property.Value, ok = p.scope.Declare(ArgumentDecl, name)
-					if !ok {
-						property.Value = p.scope.Use(name)
-						p.assumeArrowFunc = false
-					}
-				} else {
-					property.Value = p.scope.Use(name)
-				}
+				property.Name = &method.Name.PropertyName
+				property.Value = &Var{Loc: method.Name.Literal.Loc, Data: method.Name.Literal.Data}
+				property.Shorthand = true
 				if p.tt == EqToken {
 					p.next()
 					prevAssumeArrowFunc := p.assumeArrowFunc
@@ -1520,6 +1490,7 @@ func (p *Parser) parseObjectLiteral() (object ObjectExpr) {
 				}
 			}
 		}
+		property.Loc = p.loc(propStart)
 		object.List = append(object.List, property)
 		if p.tt == CommaToken {
 			p.next()
@@ -1531,16 +1502,15 @@ func (p *Parser) parseObjectLiteral() (object ObjectExpr) {
 	return
 }
 
-func (p *Parser) parseTemplateLiteral(precLeft OpPrec) (template TemplateExpr) {
+func (p *Parser) parseTemplateLiteral() (template TemplateExpr) {
 	// assume we're on 'Template' or 'TemplateStart'
-	template.Prec = OpMember
-	if precLeft < OpMember {
-		template.Prec = OpCall
-	}
+	start := p.start
 	for p.tt == TemplateStartToken || p.tt == TemplateMiddleToken {
+		partStart := p.start
 		tpl := p.data
 		p.next()
-		template.List = append(template.List, TemplatePart{tpl, p.parseExpression(OpExpr)})
+		expr := p.parseExpression(OpExpr)
+		template.List = append(template.List, TemplatePart{Loc: p.loc(partStart), Value: tpl, Expr: expr})
 	}
 	if p.tt != TemplateToken && p.tt != TemplateEndToken {
 		p.fail("template literal", TemplateToken)
@@ -1548,22 +1518,24 @@ func (p *Parser) parseTemplateLiteral(precLeft OpPrec) (template TemplateExpr) {
 	}
 	template.Tail = p.data
 	p.next() // TemplateEndToken
+	template.Loc = p.loc(start)
 	return
 }
 
 func (p *Parser) parseArguments() (args Args) {
 	// assume we're on (
+	start := p.start
+	defer func() { args.Loc = p.loc(start) }()
 	p.next()
 	args.List = make([]Arg, 0, 4)
 	for p.tt != CloseParenToken && p.tt != ErrorToken {
+		argStart := p.start
 		rest := p.tt == EllipsisToken
 		if rest {
 			p.next()
 		}
-		args.List = append(args.List, Arg{
-			Value: p.parseExpression(OpAssign),
-			Rest:  rest,
-		})
+		value := p.parseExpression(OpAssign)
+		args.List = append(args.List, Arg{Loc: p.loc(argStart), Value: value, Rest: rest})
 		if p.tt != CloseParenToken {
 			if p.tt != CommaToken {
 				p.fail("arguments", CommaToken, CloseParenToken)
@@ -1577,72 +1549,46 @@ func (p *Parser) parseArguments() (args Args) {
 	return
 }
 
-func (p *Parser) parseAsyncArrowFunc() (arrowFunc *ArrowFunc) {
+// parseAsyncArrowFunc parses `async x => ...` or `async (x) => ...`, where start is the start of the async keyword.
+func (p *Parser) parseAsyncArrowFunc(start int) (arrowFunc *ArrowFunc) {
 	// expect we're at Identifier or Yield or (
 	arrowFunc = &ArrowFunc{}
-	parent := p.enterScope(&arrowFunc.Body.Scope, true)
 	prevAwait, prevYield := p.await, p.yield
 	p.await, p.yield = true, false
 
 	if IsIdentifier(p.tt) || !prevYield && p.tt == YieldToken {
-		ref, _ := p.scope.Declare(ArgumentDecl, p.data) // cannot fail
+		loc := p.tokLoc()
+		arrowFunc.Params = Params{Loc: loc, List: []BindingElement{{Loc: loc, Binding: &Var{Loc: loc, Data: p.data}}}}
 		p.next()
-		arrowFunc.Params.List = []BindingElement{{Binding: ref}}
 	} else {
 		arrowFunc.Params = p.parseFuncParams("arrow function")
 		// CallExpression of 'async(params)' already handled
 	}
 
 	arrowFunc.Async = true
-	arrowFunc.Body.List = p.parseArrowFuncBody()
+	arrowFunc.Body, arrowFunc.Expr = p.parseArrowFuncBody()
 
 	p.await, p.yield = prevAwait, prevYield
-	p.exitScope(parent)
+	arrowFunc.Loc = p.loc(start)
 	return
 }
 
 func (p *Parser) parseIdentifierArrowFunc(v *Var) (arrowFunc *ArrowFunc) {
 	// expect we're at =>
 	arrowFunc = &ArrowFunc{}
-	parent := p.enterScope(&arrowFunc.Body.Scope, true)
 	prevAwait, prevYield := p.await, p.yield
 	p.await, p.yield = false, false
 
-	if 1 < v.Uses {
-		v.Uses--
-		v, _ = p.scope.Declare(ArgumentDecl, parse.Copy(v.Data)) // cannot fail
-	} else {
-		// if v.Uses==1 it must be undeclared and be the last added
-		p.scope.Parent.Undeclared = p.scope.Parent.Undeclared[:len(p.scope.Parent.Undeclared)-1]
-		if p.scope.Parent.VarIndices != nil {
-			index := -len(p.scope.Parent.Undeclared) - 1
-			for name, indices := range p.scope.Parent.VarIndices {
-				var updated bool
-				for i := 0; i < len(indices); i++ {
-					if indices[i] == index {
-						indices = append(indices[:i], indices[i+1:]...)
-						updated = true
-						i--
-					}
-				}
-				if updated {
-					p.scope.Parent.VarIndices[name] = indices
-				}
-			}
-		}
-		v.Decl = ArgumentDecl
-		p.scope.addDeclared(v)
-	}
-
-	arrowFunc.Params.List = []BindingElement{{v, nil}}
-	arrowFunc.Body.List = p.parseArrowFuncBody()
+	arrowFunc.Params = Params{Loc: v.Loc, List: []BindingElement{{Loc: v.Loc, Binding: v}}}
+	arrowFunc.Body, arrowFunc.Expr = p.parseArrowFuncBody()
 
 	p.await, p.yield = prevAwait, prevYield
-	p.exitScope(parent)
+	arrowFunc.Loc = p.loc(v.Start)
 	return
 }
 
-func (p *Parser) parseArrowFuncBody() (list []IStmt) {
+// parseArrowFuncBody parses the body after =>, which is either a block or an expression.
+func (p *Parser) parseArrowFuncBody() (body *BlockStmt, expr IExpr) {
 	// expect we're at arrow
 	if p.tt != ArrowToken {
 		p.fail("arrow function", ArrowToken)
@@ -1653,32 +1599,29 @@ func (p *Parser) parseArrowFuncBody() (list []IStmt) {
 	}
 	p.next()
 
-	// mark undeclared vars as arguments in `function f(a=b){var b}` where the b's are different vars
-	p.scope.MarkFuncArgs()
-
 	if p.tt == OpenBraceToken {
 		prevIn, prevRetrn := p.in, p.retrn
 		p.in, p.retrn = true, true
 
 		prevAllowDirectivePrologue := p.allowDirectivePrologue
 		p.allowDirectivePrologue = true
-		list = p.parseStmtList("arrow function")
+		body = p.parseBlockStmt("arrow function")
 		p.allowDirectivePrologue = prevAllowDirectivePrologue
 
 		p.in, p.retrn = prevIn, prevRetrn
 	} else {
-		list = []IStmt{&ReturnStmt{p.parseExpression(OpAssign)}}
+		expr = p.parseExpression(OpAssign)
 	}
 	return
 }
 
-func (p *Parser) parseIdentifierExpression(prec OpPrec, ident []byte) IExpr {
-	var left IExpr
-	left = p.scope.Use(ident)
-	return p.parseExpressionSuffix(left, prec, OpPrimary)
+// parseIdentifierExpression parses an expression that starts with the already consumed identifier ident at loc.
+func (p *Parser) parseIdentifierExpression(prec OpPrec, ident []byte, loc Loc) IExpr {
+	return p.parseExpressionSuffix(&Var{Loc: loc, Data: ident}, prec, OpPrimary)
 }
 
-func (p *Parser) parseAsyncExpression(prec OpPrec, async []byte) IExpr {
+// parseAsyncExpression parses an expression that starts with the already consumed async keyword at asyncLoc.
+func (p *Parser) parseAsyncExpression(prec OpPrec, async []byte, asyncLoc Loc) IExpr {
 	// IdentifierReference, AsyncFunctionExpression, AsyncGeneratorExpression
 	// CoverCallExpressionAndAsyncArrowHead, AsyncArrowFunction
 	// assume we're at a token after async
@@ -1686,19 +1629,22 @@ func (p *Parser) parseAsyncExpression(prec OpPrec, async []byte) IExpr {
 	precLeft := OpPrimary
 	if !p.prevLT && p.tt == FunctionToken {
 		// primary expression
-		left = p.parseAsyncFuncExpr()
+		prevIn := p.in
+		p.in = true
+		left = p.parseFunc(true, true, asyncLoc.Start)
+		p.in = prevIn
 	} else if !p.prevLT && prec <= OpAssign && (p.tt == OpenParenToken || IsIdentifier(p.tt) || p.tt == YieldToken || p.tt == AwaitToken) {
 		// async arrow function expression or call expression
 		if p.tt == AwaitToken || p.yield && p.tt == YieldToken {
 			p.fail("arrow function")
 			return nil
 		} else if p.tt == OpenParenToken {
-			return p.parseParenthesizedExpression(prec, async)
+			return p.parseParenthesizedExpression(prec, async, asyncLoc)
 		}
-		left = p.parseAsyncArrowFunc()
+		left = p.parseAsyncArrowFunc(asyncLoc.Start)
 		precLeft = OpAssign
 	} else {
-		left = p.scope.Use(async)
+		left = &Var{Loc: asyncLoc, Data: async}
 	}
 	// can be async(args), async => ..., or e.g. async + ...
 	return p.parseExpressionSuffix(left, prec, precLeft)
@@ -1719,19 +1665,21 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 			p.fail("regular expression")
 			return nil
 		}
+		p.setTokenLoc()
 	}
 
+	start := p.start
 	var left IExpr
 	precLeft := OpPrimary
 
 	if IsIdentifier(p.tt) && p.tt != AsyncToken {
-		left = p.scope.Use(p.data)
+		left = &Var{Loc: p.tokLoc(), Data: p.data}
 		p.next()
 		suffix := p.parseExpressionSuffix(left, prec, precLeft)
 		p.exprLevel--
 		return suffix
 	} else if IsNumeric(p.tt) {
-		left = &LiteralExpr{p.tt, p.data}
+		left = &LiteralExpr{Loc: p.tokLoc(), TokenType: p.tt, Data: p.data}
 		p.next()
 		suffix := p.parseExpressionSuffix(left, prec, precLeft)
 		p.exprLevel--
@@ -1740,7 +1688,7 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 
 	switch tt := p.tt; tt {
 	case StringToken, ThisToken, NullToken, TrueToken, FalseToken, RegExpToken:
-		left = &LiteralExpr{p.tt, p.data}
+		left = &LiteralExpr{TokenType: p.tt, Data: p.data}
 		p.next()
 	case OpenBracketToken:
 		prevIn := p.in
@@ -1761,14 +1709,14 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 			p.next()
 			prevIn := p.in
 			p.in = true
-			left = &GroupExpr{p.parseExpression(OpExpr)}
+			left = &GroupExpr{X: p.parseExpression(OpExpr)}
 			p.in = prevIn
 			if !p.consume("expression", CloseParenToken) {
 				return nil
 			}
 			break
 		}
-		suffix := p.parseParenthesizedExpression(prec, nil)
+		suffix := p.parseParenthesizedExpression(prec, nil, Loc{})
 		p.exprLevel--
 		return suffix
 	case NotToken, BitNotToken, TypeofToken, VoidToken, DeleteToken:
@@ -1777,7 +1725,7 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 			return nil
 		}
 		p.next()
-		left = &UnaryExpr{tt, p.parseExpression(OpUnary)}
+		left = &UnaryExpr{Op: tt, X: p.parseExpression(OpUnary)}
 		precLeft = OpUnary
 	case AddToken:
 		if OpUnary < prec {
@@ -1785,7 +1733,7 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 			return nil
 		}
 		p.next()
-		left = &UnaryExpr{PosToken, p.parseExpression(OpUnary)}
+		left = &UnaryExpr{Op: PosToken, X: p.parseExpression(OpUnary)}
 		precLeft = OpUnary
 	case SubToken:
 		if OpUnary < prec {
@@ -1793,7 +1741,7 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 			return nil
 		}
 		p.next()
-		left = &UnaryExpr{NegToken, p.parseExpression(OpUnary)}
+		left = &UnaryExpr{Op: NegToken, X: p.parseExpression(OpUnary)}
 		precLeft = OpUnary
 	case IncrToken:
 		if OpUpdate < prec {
@@ -1801,7 +1749,7 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 			return nil
 		}
 		p.next()
-		left = &UnaryExpr{PreIncrToken, p.parseExpression(OpUnary)}
+		left = &UnaryExpr{Op: PreIncrToken, X: p.parseExpression(OpUnary)}
 		precLeft = OpUnary
 	case DecrToken:
 		if OpUpdate < prec {
@@ -1809,19 +1757,19 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 			return nil
 		}
 		p.next()
-		left = &UnaryExpr{PreDecrToken, p.parseExpression(OpUnary)}
+		left = &UnaryExpr{Op: PreDecrToken, X: p.parseExpression(OpUnary)}
 		precLeft = OpUnary
 	case AwaitToken:
 		// either accepted as IdentifierReference or as AwaitExpression
 		if p.await && prec <= OpUnary {
 			p.next()
-			left = &UnaryExpr{tt, p.parseExpression(OpUnary)}
+			left = &UnaryExpr{Op: tt, X: p.parseExpression(OpUnary)}
 			precLeft = OpUnary
 		} else if p.await {
 			p.fail("expression")
 			return nil
 		} else {
-			left = p.scope.Use(p.data)
+			left = &Var{Data: p.data}
 			p.next()
 		}
 	case NewToken:
@@ -1834,12 +1782,10 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 			left = &NewTargetExpr{}
 			precLeft = OpMember
 		} else {
-			newExpr := &NewExpr{p.parseExpression(OpNew), nil}
+			newExpr := &NewExpr{X: p.parseExpression(OpNew)}
 			if p.tt == OpenParenToken {
 				args := p.parseArguments()
-				if len(args.List) != 0 {
-					newExpr.Args = &args
-				}
+				newExpr.Args = &args
 				precLeft = OpMember
 			} else {
 				precLeft = OpNew
@@ -1848,7 +1794,7 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 		}
 	case ImportToken:
 		// OpMember < prec does never happen
-		left = &LiteralExpr{p.tt, p.data}
+		left = &LiteralExpr{TokenType: p.tt, Data: p.data}
 		p.next()
 		if p.tt == DotToken {
 			p.next()
@@ -1868,7 +1814,7 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 		}
 	case SuperToken:
 		// OpMember < prec does never happen
-		left = &LiteralExpr{p.tt, p.data}
+		left = &LiteralExpr{TokenType: p.tt, Data: p.data}
 		p.next()
 		if OpCall < prec && p.tt != DotToken && p.tt != OpenBracketToken {
 			p.fail("super expression", OpenBracketToken, DotToken)
@@ -1903,30 +1849,30 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 			p.fail("expression")
 			return nil
 		} else {
-			left = p.scope.Use(p.data)
+			left = &Var{Data: p.data}
 			p.next()
 		}
 	case AsyncToken:
-		async := p.data
+		// parseAsyncExpression also parses the rest of the expression
+		async, asyncLoc := p.data, p.tokLoc()
 		p.next()
-		prevIn := p.in
-		p.in = true
-		left = p.parseAsyncExpression(prec, async)
-		p.in = prevIn
+		left = p.parseAsyncExpression(prec, async, asyncLoc)
+		p.exprLevel--
+		return left
 	case ClassToken:
 		prevIn := p.in
 		p.in = true
-		left = p.parseClassExpr()
+		left = p.parseAnyClass(true, start)
 		p.in = prevIn
 	case FunctionToken:
 		prevIn := p.in
 		p.in = true
-		left = p.parseFuncExpr()
+		left = p.parseFunc(false, true, start)
 		p.in = prevIn
 	case TemplateToken, TemplateStartToken:
 		prevIn := p.in
 		p.in = true
-		template := p.parseTemplateLiteral(precLeft)
+		template := p.parseTemplateLiteral()
 		left = &template
 		p.in = prevIn
 	case PrivateIdentifierToken:
@@ -1934,7 +1880,7 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 			p.fail("expression")
 			return nil
 		}
-		left = p.scope.Use(p.data)
+		left = &Var{Data: p.data}
 		p.next()
 		if p.tt != InToken {
 			p.fail("relational expression", InToken)
@@ -1944,6 +1890,7 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 		p.fail("expression")
 		return nil
 	}
+	p.setLoc(left, start)
 	suffix := p.parseExpressionSuffix(left, prec, precLeft)
 	p.exprLevel--
 	return suffix
@@ -1951,6 +1898,11 @@ func (p *Parser) parseExpression(prec OpPrec) IExpr {
 
 // parseExpressionSuffix parses an expression recursively by their suffixes. prec is the precedence level (or higher) that is allowed (we may return earlier when an operator has a lower precedence), while precLeft is the precedence level of the preceding (left side) of the expression at this point (may be an error if it is lower than allowed). For example: when we encounter || we parse LogicalOR: LogicalOR || LogicalAND, if prec is higher than LogicalOR we return the expression and parse || and the rest higher up, if precLeft is lower than LogicalOR (the part before ||), this is invalid syntax.
 func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr {
+	if left == nil {
+		return nil
+	}
+	// every node built here wraps the expression to its left, so they all start where left starts
+	start := left.Location().Start
 	for i := 0; ; i++ {
 		if 1000 < p.exprLevel+i {
 			p.failMessage("too many nested expressions")
@@ -1969,7 +1921,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 			// the right-hand side is never a binding, even when the left-hand side is a binding pattern with an initializer in arrow function parameters
 			prevAssumeArrowFunc := p.assumeArrowFunc
 			p.assumeArrowFunc = false
-			left = &BinaryExpr{tt, left, p.parseExpression(OpAssign)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpAssign)}
 			p.assumeArrowFunc = prevAssumeArrowFunc && tt == EqToken
 			precLeft = OpAssign
 		case LtToken, LtEqToken, GtToken, GtEqToken, InToken, InstanceofToken:
@@ -1981,7 +1933,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpShift)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpShift)}
 			precLeft = OpCompare
 		case EqEqToken, NotEqToken, EqEqEqToken, NotEqEqToken:
 			if OpEquals < prec {
@@ -1992,7 +1944,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpCompare)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpCompare)}
 			precLeft = OpEquals
 		case AndToken:
 			if OpAnd < prec {
@@ -2002,7 +1954,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpBitOr)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpBitOr)}
 			precLeft = OpAnd
 		case OrToken:
 			if OpOr < prec {
@@ -2012,7 +1964,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpAnd)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpAnd)}
 			precLeft = OpOr
 		case NullishToken:
 			if OpCoalesce < prec {
@@ -2022,11 +1974,15 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpBitOr)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpBitOr)}
 			precLeft = OpCoalesce
 		case DotToken:
 			// OpMember < prec does never happen
 			if precLeft < OpLHS {
+				if p.prevLT {
+					// an arrow function with a block body cannot be continued, so a line break ends the statement (ASI)
+					return left
+				}
 				p.fail("expression")
 				return nil
 			} else if OpMember < precLeft {
@@ -2038,14 +1994,18 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			if p.tt == PrivateIdentifierToken {
-				left = &DotExpr{left, p.scope.Use(p.data), precLeft, false}
+				left = &DotExpr{X: left, Y: &Var{Loc: p.tokLoc(), Data: p.data}}
 			} else {
-				left = &DotExpr{left, LiteralExpr{IdentifierToken, p.data}, precLeft, false}
+				left = &DotExpr{X: left, Y: &LiteralExpr{Loc: p.tokLoc(), TokenType: IdentifierToken, Data: p.data}}
 			}
 			p.next()
 		case OpenBracketToken:
 			// OpMember < prec does never happen
 			if precLeft < OpLHS {
+				if p.prevLT {
+					// an arrow function with a block body cannot be continued, so a line break ends the statement (ASI)
+					return left
+				}
 				p.fail("expression")
 				return nil
 			} else if OpMember < precLeft {
@@ -2054,7 +2014,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 			p.next()
 			prevIn := p.in
 			p.in = true
-			left = &IndexExpr{left, p.parseExpression(OpExpr), precLeft, false}
+			left = &IndexExpr{X: left, Y: p.parseExpression(OpExpr)}
 			p.in = prevIn
 			if !p.consume("index expression", CloseBracketToken) {
 				return nil
@@ -2063,6 +2023,10 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 			if OpCall < prec {
 				return left
 			} else if precLeft < OpLHS {
+				if p.prevLT {
+					// an arrow function with a block body cannot be continued, so a line break ends the statement (ASI)
+					return left
+				}
 				p.fail("expression")
 				return nil
 			} else if OpCall < precLeft {
@@ -2070,11 +2034,15 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 			}
 			prevIn := p.in
 			p.in = true
-			left = &CallExpr{left, p.parseArguments(), precLeft, false}
+			left = &CallExpr{X: left, Args: p.parseArguments()}
 			p.in = prevIn
 		case TemplateToken, TemplateStartToken:
 			// OpMember < prec does never happen
 			if precLeft < OpLHS {
+				if p.prevLT {
+					// an arrow function with a block body cannot be continued, so a line break ends the statement (ASI)
+					return left
+				}
 				p.fail("expression")
 				return nil
 			} else if OpMember < precLeft {
@@ -2082,7 +2050,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 			}
 			prevIn := p.in
 			p.in = true
-			template := p.parseTemplateLiteral(precLeft)
+			template := p.parseTemplateLiteral()
 			template.Tag = left
 			left = &template
 			p.in = prevIn
@@ -2090,29 +2058,32 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 			if OpOpt < prec {
 				return left
 			} else if precLeft < OpLHS {
+				if p.prevLT {
+					// an arrow function with a block body cannot be continued, so a line break ends the statement (ASI)
+					return left
+				}
 				p.fail("expression")
 				return nil
 			}
 			p.next()
 			if p.tt == OpenParenToken {
-				left = &CallExpr{left, p.parseArguments(), OpOpt, true}
+				left = &CallExpr{X: left, Args: p.parseArguments(), Optional: true}
 			} else if p.tt == OpenBracketToken {
 				p.next()
-				left = &IndexExpr{left, p.parseExpression(OpExpr), OpOpt, true}
+				left = &IndexExpr{X: left, Y: p.parseExpression(OpExpr), Optional: true}
 				if !p.consume("optional chaining expression", CloseBracketToken) {
 					return nil
 				}
 			} else if p.tt == TemplateToken || p.tt == TemplateStartToken {
-				template := p.parseTemplateLiteral(precLeft)
-				template.Prec = OpOpt
+				template := p.parseTemplateLiteral()
 				template.Tag = left
 				template.Optional = true
 				left = &template
 			} else if IsIdentifierName(p.tt) {
-				left = &DotExpr{left, LiteralExpr{IdentifierToken, p.data}, OpOpt, true}
+				left = &DotExpr{X: left, Y: &LiteralExpr{Loc: p.tokLoc(), TokenType: IdentifierToken, Data: p.data}, Optional: true}
 				p.next()
 			} else if p.tt == PrivateIdentifierToken {
-				left = &DotExpr{left, p.scope.Use(p.data), OpOpt, true}
+				left = &DotExpr{X: left, Y: &Var{Loc: p.tokLoc(), Data: p.data}, Optional: true}
 				p.next()
 			} else {
 				p.fail("optional chaining expression", IdentifierToken, OpenParenToken, OpenBracketToken, TemplateToken)
@@ -2127,7 +2098,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &UnaryExpr{PostIncrToken, left}
+			left = &UnaryExpr{Op: PostIncrToken, X: left}
 			precLeft = OpUpdate
 		case DecrToken:
 			if p.prevLT || OpUpdate < prec {
@@ -2137,7 +2108,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &UnaryExpr{PostDecrToken, left}
+			left = &UnaryExpr{Op: PostDecrToken, X: left}
 			precLeft = OpUpdate
 		case ExpToken:
 			if OpExp < prec {
@@ -2147,7 +2118,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpExp)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpExp)}
 			precLeft = OpExp
 		case MulToken, DivToken, ModToken:
 			if OpMul < prec {
@@ -2157,7 +2128,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpExp)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpExp)}
 			precLeft = OpMul
 		case AddToken, SubToken:
 			if OpAdd < prec {
@@ -2167,7 +2138,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpMul)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpMul)}
 			precLeft = OpAdd
 		case LtLtToken, GtGtToken, GtGtGtToken:
 			if OpShift < prec {
@@ -2177,7 +2148,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpAdd)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpAdd)}
 			precLeft = OpShift
 		case BitAndToken:
 			if OpBitAnd < prec {
@@ -2187,7 +2158,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpEquals)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpEquals)}
 			precLeft = OpBitAnd
 		case BitXorToken:
 			if OpBitXor < prec {
@@ -2197,7 +2168,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpBitAnd)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpBitAnd)}
 			precLeft = OpBitXor
 		case BitOrToken:
 			if OpBitOr < prec {
@@ -2207,7 +2178,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			p.next()
-			left = &BinaryExpr{tt, left, p.parseExpression(OpBitXor)}
+			left = &BinaryExpr{Op: tt, X: left, Y: p.parseExpression(OpBitXor)}
 			precLeft = OpBitOr
 		case QuestionToken:
 			if OpAssign < prec {
@@ -2225,7 +2196,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				return nil
 			}
 			elseExpr := p.parseExpression(OpAssign)
-			left = &CondExpr{left, ifExpr, elseExpr}
+			left = &CondExpr{Cond: left, X: ifExpr, Y: elseExpr}
 			precLeft = OpAssign
 		case CommaToken:
 			if OpExpr < prec {
@@ -2236,7 +2207,7 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 				commaExpr.List = append(commaExpr.List, p.parseExpression(OpAssign))
 				i-- // adjust expression nesting limit
 			} else {
-				left = &CommaExpr{[]IExpr{left, p.parseExpression(OpAssign)}}
+				left = &CommaExpr{List: []IExpr{left, p.parseExpression(OpAssign)}}
 			}
 			precLeft = OpExpr
 		case ArrowToken:
@@ -2259,52 +2230,52 @@ func (p *Parser) parseExpressionSuffix(left IExpr, prec, precLeft OpPrec) IExpr 
 		default:
 			return left
 		}
+		p.setLoc(left, start)
 	}
 }
 
 func (p *Parser) parseAssignExprOrParam() IExpr {
 	// this could be a BindingElement or an AssignmentExpression. Here we handle BindingIdentifier with a possible Initializer, BindingPattern will be handled by parseArrayLiteral or parseObjectLiteral
 	if p.assumeArrowFunc && p.isIdentifierReference(p.tt) {
-		tt := p.tt
-		data := p.data
+		tt, data, loc := p.tt, p.data, p.tokLoc()
 		p.next()
 		if p.tt == EqToken || p.tt == CommaToken || p.tt == CloseParenToken || p.tt == CloseBraceToken || p.tt == CloseBracketToken {
-			var ok bool
-			var left IExpr
-			left, ok = p.scope.Declare(ArgumentDecl, data)
-			if ok {
-				p.assumeArrowFunc = false
-				left = p.parseExpressionSuffix(left, OpAssign, OpPrimary)
-				p.assumeArrowFunc = true
-				return left
-			}
+			p.assumeArrowFunc = false
+			left := p.parseExpressionSuffix(&Var{Loc: loc, Data: data}, OpAssign, OpPrimary)
+			p.assumeArrowFunc = true
+			return left
 		}
 		p.assumeArrowFunc = false
 		if tt == AsyncToken {
-			return p.parseAsyncExpression(OpAssign, data)
+			return p.parseAsyncExpression(OpAssign, data, loc)
 		}
-		return p.parseIdentifierExpression(OpAssign, data)
+		return p.parseIdentifierExpression(OpAssign, data, loc)
 	} else if p.tt != OpenBracketToken && p.tt != OpenBraceToken {
 		p.assumeArrowFunc = false
 	}
 	return p.parseExpression(OpAssign)
 }
 
-func (p *Parser) parseParenthesizedExpression(prec OpPrec, async []byte) IExpr {
-	// parse ArrowFunc, AsyncArrowFunc, AsyncCallExpr, ParenthesizedExpr
+// parseParenthesizedExpression parses an arrow function, async arrow function, async call or parenthesized expression.
+// We are at the opening parenthesis; async is the already consumed async keyword at asyncLoc, or nil.
+func (p *Parser) parseParenthesizedExpression(prec OpPrec, async []byte, asyncLoc Loc) IExpr {
 	var left IExpr
 	precLeft := OpPrimary
 
 	// expect to be at (
+	parenStart := p.start
+	start := parenStart
+	isAsync := async != nil // prevLT is false before open parenthesis
+	if isAsync {
+		start = asyncLoc.Start
+	}
 	p.next()
 
-	isAsync := async != nil // prevLT is false before open parenthesis
 	arrowFunc := &ArrowFunc{}
-	parent := p.enterScope(&arrowFunc.Body.Scope, true)
 	prevAssumeArrowFunc, prevIn := p.assumeArrowFunc, p.in
 	p.assumeArrowFunc, p.in = true, true
 
-	// parse an Arguments expression but assume we might be parsing an (async) arrow function or ParenthesisedExpression. If this is really an arrow function, parsing as an Arguments expression cannot fail as AssignmentExpression, ArrayLiteral, and ObjectLiteral are supersets of SingleNameBinding, ArrayBindingPattern, and ObjectBindingPattern respectively. Any identifier that would be a BindingIdentifier in case of an arrow function, will be added as such to the scope. If finally this is not an arrow function, we will demote those variables as undeclared and merge them with the parent scope.
+	// Parse an Arguments expression but assume we might be parsing an (async) arrow function or ParenthesisedExpression. If this is really an arrow function, parsing as an Arguments expression cannot fail as AssignmentExpression, ArrayLiteral, and ObjectLiteral are supersets of SingleNameBinding, ArrayBindingPattern, and ObjectBindingPattern respectively.
 
 	rests := 0
 	var args Args
@@ -2317,13 +2288,15 @@ func (p *Parser) parseParenthesizedExpression(prec OpPrec, async []byte) IExpr {
 			}
 		}
 
+		argStart := p.start
 		rest := p.tt == EllipsisToken
 		if rest {
 			p.next()
 			rests++
 		}
 
-		args.List = append(args.List, Arg{p.parseAssignExprOrParam(), rest})
+		value := p.parseAssignExprOrParam()
+		args.List = append(args.List, Arg{Loc: p.loc(argStart), Value: value, Rest: rest})
 		if p.tt != CommaToken {
 			break
 		}
@@ -2334,6 +2307,7 @@ func (p *Parser) parseParenthesizedExpression(prec OpPrec, async []byte) IExpr {
 		return nil
 	}
 	p.next()
+	args.Loc = p.loc(parenStart)
 	isArrowFunc := !p.prevLT && p.tt == ArrowToken && p.assumeArrowFunc
 	hasLastRest := 0 < rests && p.assumeArrowFunc
 	p.assumeArrowFunc, p.in = prevAssumeArrowFunc, prevIn
@@ -2344,7 +2318,7 @@ func (p *Parser) parseParenthesizedExpression(prec OpPrec, async []byte) IExpr {
 
 		// arrow function
 		arrowFunc.Async = isAsync
-		arrowFunc.Params = Params{List: make([]BindingElement, 0, len(args.List)-rests)}
+		arrowFunc.Params = Params{Loc: args.Loc, List: make([]BindingElement, 0, len(args.List)-rests)}
 		for _, arg := range args.List {
 			if arg.Rest {
 				arrowFunc.Params.Rest = p.exprToBinding(arg.Value)
@@ -2352,11 +2326,11 @@ func (p *Parser) parseParenthesizedExpression(prec OpPrec, async []byte) IExpr {
 				arrowFunc.Params.List = append(arrowFunc.Params.List, p.exprToBindingElement(arg.Value)) // can not fail when assumArrowFunc is set
 			}
 		}
-		arrowFunc.Body.List = p.parseArrowFuncBody()
+		arrowFunc.Body, arrowFunc.Expr = p.parseArrowFuncBody()
 
 		p.await, p.yield = prevAwait, prevYield
-		p.exitScope(parent)
 
+		arrowFunc.Loc = p.loc(start)
 		left = arrowFunc
 		precLeft = OpAssign
 	} else if !isAsync && (len(args.List) == 0 || hasLastRest) {
@@ -2365,36 +2339,32 @@ func (p *Parser) parseParenthesizedExpression(prec OpPrec, async []byte) IExpr {
 	} else if isAsync && OpCall < prec || !isAsync && 0 < rests {
 		p.fail("expression")
 		return nil
+	} else if isAsync {
+		// call expression
+		left = &CallExpr{Loc: p.loc(start), X: &Var{Loc: asyncLoc, Data: async}, Args: args}
+		precLeft = OpCall
 	} else {
-		// for any nested FuncExpr/ArrowFunc scope, Parent will point to the temporary scope created in case this was an arrow function instead of a parenthesized expression. This is not a problem as Parent is only used for defining new variables, and we already parsed all the nested scopes so that Parent (not Func) are not relevant anymore. Anyways, the Parent will just point to an empty scope, whose Parent/Func will point to valid scopes. This should not be a big deal.
-		// Here we move all declared ArgumentDecls (in case of an arrow function) to its parent scope as undeclared variables (identifiers used in a parenthesized expression).
-		p.exitScope(parent)
-		arrowFunc.Body.Scope.UndeclareScope()
-
-		if isAsync {
-			// call expression
-			left = p.scope.Use(async)
-			left = &CallExpr{left, args, OpCall, false}
-			precLeft = OpCall
-		} else {
-			// parenthesized expression
-			if 1 < len(args.List) {
-				commaExpr := &CommaExpr{}
-				for _, arg := range args.List {
-					commaExpr.List = append(commaExpr.List, arg.Value)
-				}
-				left = &GroupExpr{commaExpr}
-			} else {
-				left = &GroupExpr{args.List[0].Value}
+		// parenthesized expression
+		if 1 < len(args.List) {
+			commaExpr := &CommaExpr{}
+			for _, arg := range args.List {
+				commaExpr.List = append(commaExpr.List, arg.Value)
 			}
+			commaExpr.Loc = Loc{args.List[0].Start, args.List[len(args.List)-1].End}
+			left = &GroupExpr{Loc: p.loc(start), X: commaExpr}
+		} else {
+			left = &GroupExpr{Loc: p.loc(start), X: args.List[0].Value}
 		}
 	}
 	return p.parseExpressionSuffix(left, prec, precLeft)
 }
 
 // exprToBindingElement and exprToBinding convert a CoverParenthesizedExpressionAndArrowParameterList into FormalParameters.
-// Any unbound variables of the parameters (Initializer, ComputedPropertyName) are kept in the parent scope
 func (p *Parser) exprToBindingElement(expr IExpr) (bindingElement BindingElement) {
+	if expr == nil {
+		return
+	}
+	bindingElement.Loc = expr.Location()
 	if assign, ok := expr.(*BinaryExpr); ok && assign.Op == EqToken {
 		bindingElement.Binding = p.exprToBinding(assign.X)
 		bindingElement.Default = assign.Y
@@ -2410,20 +2380,20 @@ func (p *Parser) exprToBinding(expr IExpr) (binding IBinding) {
 	} else if v, ok := expr.(*Var); ok {
 		binding = v
 	} else if array, ok := expr.(*ArrayExpr); ok {
-		bindingArray := BindingArray{}
+		bindingArray := BindingArray{Loc: array.Loc}
 		for _, item := range array.List {
 			if item.Spread {
 				// can only BindingIdentifier or BindingPattern
 				bindingArray.Rest = p.exprToBinding(item.Value)
 				break
 			}
-			var bindingElement BindingElement
-			bindingElement = p.exprToBindingElement(item.Value)
+			bindingElement := p.exprToBindingElement(item.Value)
+			bindingElement.Loc = item.Loc
 			bindingArray.List = append(bindingArray.List, bindingElement)
 		}
 		binding = &bindingArray
 	} else if object, ok := expr.(*ObjectExpr); ok {
-		bindingObject := BindingObject{}
+		bindingObject := BindingObject{Loc: object.Loc}
 		for _, item := range object.List {
 			if item.Spread {
 				// can only be BindingIdentifier
@@ -2432,11 +2402,12 @@ func (p *Parser) exprToBinding(expr IExpr) (binding IBinding) {
 			}
 
 			bindingElement := p.exprToBindingElement(item.Value)
-			if v, ok := item.Value.(*Var); item.Name == nil || (ok && item.Name.IsIdent(v.Data)) {
+			if item.Name == nil || item.Shorthand {
 				// IdentifierReference : Initializer
 				bindingElement.Default = item.Init
+				bindingElement.Loc = item.Loc
 			}
-			bindingObject.List = append(bindingObject.List, BindingObjectItem{Key: item.Name, Value: bindingElement})
+			bindingObject.List = append(bindingObject.List, BindingObjectItem{Loc: item.Loc, Key: item.Name, Value: bindingElement, Shorthand: item.Shorthand})
 		}
 		binding = &bindingObject
 	} else {
