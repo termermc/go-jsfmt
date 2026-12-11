@@ -59,12 +59,16 @@ func Parse(r *parse.Input, o Options) (*AST, error) {
 			ast.BlockStmt.List = append(ast.BlockStmt.List, p.parseStmt(true))
 		}
 	} else {
-		// catch shebang in first line
-		if r.Peek(0) == '#' && r.Peek(1) == '!' {
-			r.Move(2)
+		// catch shebang in first line, after a byte order mark if there is one
+		bom := 0
+		if r.Peek(0) == 0xEF && r.Peek(1) == 0xBB && r.Peek(2) == 0xBF {
+			bom = 3
+		}
+		if r.Peek(bom) == '#' && r.Peek(bom+1) == '!' {
+			r.Move(bom + 2)
 			p.l.consumeSingleLineComment() // consume till end-of-line
 			shebang := r.Shift()
-			p.comments = append(p.comments, Comment{Loc: Loc{0, len(shebang)}, Value: shebang})
+			p.comments = append(p.comments, Comment{Loc: Loc{bom, len(shebang)}, Value: shebang[bom:]})
 		}
 
 		// parse JS module
@@ -956,6 +960,10 @@ func (p *Parser) parseExportStmt() (exportStmt ExportStmt) {
 		return
 	}
 	if p.tt == SemicolonToken {
+		// The semicolon ends the declaration, as it does a declaration statement.
+		if v, ok := exportStmt.Decl.(*VarDecl); ok {
+			v.Loc.End = p.tokLoc().End
+		}
 		p.next()
 	}
 	p.yield, p.await, p.deflt = prevYield, prevAwait, prevDeflt

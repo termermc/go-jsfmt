@@ -1,0 +1,19 @@
+{
+  "default": {},
+  "narrow": { "printWidth": 40 },
+  "compact": {
+    "printWidth": 100,
+    "useTabs": true,
+    "singleQuote": true,
+    "semi": false,
+    "arrowParens": "avoid",
+    "trailingComma": "es5",
+    "bracketSpacing": false,
+    "quoteProps": "consistent",
+    "objectWrap": "collapse"
+  },
+  "wide-indent": { "printWidth": 60, "tabWidth": 4, "trailingComma": "none", "quoteProps": "preserve" },
+  "curious": { "ternaryStyle": "curious" },
+  "curious-tabs": { "ternaryStyle": "curious", "useTabs": true, "printWidth": 60 },
+  "operator-start": { "operatorPosition": "start", "endOfLine": "crlf" }
+}

@@ -9,6 +9,7 @@ import (
 // Error is a parsing error returned by parser. It contains a message and an offset at which the error occurred.
 type Error struct {
 	Message string
+	Offset  int // byte offset
 	Line    int
 	Column  int
 	Context string
@@ -22,6 +23,7 @@ func NewError(r io.Reader, offset int, message string, a ...interface{}) *Error 
 	}
 	return &Error{
 		Message: message,
+		Offset:  offset,
 		Line:    line,
 		Column:  column,
 		Context: context,

@@ -22,14 +22,22 @@ var (
 
 // FnmatchCase tests whether the name matches the given pattern case included.
 func FnmatchCase(pattern, name string) (bool, error) {
-	p := translate(pattern)
-
-	r, err := regexp.Compile(fmt.Sprintf("^%s$", p))
+	r, err := Compile(pattern)
 	if err != nil {
-		return false, fmt.Errorf("error compiling %q: %w", pattern, err)
+		return false, err
 	}
 
 	return r.MatchString(name), nil
+}
+
+// Compile translates the pattern into a regular expression that matches the whole name.
+func Compile(pattern string) (*regexp.Regexp, error) {
+	r, err := regexp.Compile(fmt.Sprintf("^%s$", translate(pattern)))
+	if err != nil {
+		return nil, fmt.Errorf("error compiling %q: %w", pattern, err)
+	}
+
+	return r, nil
 }
 
 func translate(pattern string) string { //nolint:funlen,gocognit,gocyclo,cyclop,maintidx
@@ -105,7 +113,7 @@ func translate(pattern string) string { //nolint:funlen,gocognit,gocyclo,cyclop,
 
 					index = p + 1
 				} else {
-					if index < length && pat[index] == '!' || pat[index] == '^' {
+					if index < length && (pat[index] == '!' || pat[index] == '^') {
 						result.WriteString("[^")
 
 						index++

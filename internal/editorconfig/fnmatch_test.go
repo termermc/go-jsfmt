@@ -25,6 +25,8 @@ func TestTranslate(t *testing.T) {
 		{"{e,\\},f}", `(?:e|}|f)`},
 		{"{a,{b,c}}", `(?:a|(?:b|c))`},
 		{"{{a,b},c}", `(?:(?:a|b)|c)`},
+		{"a[", `a[`},   // used to panic; the pattern is invalid
+		{"a[!", `a[^`}, // likewise
 	}
 
 	for _, test := range tests {

@@ -42,3 +42,5 @@ The changes remove the dependencies on `gopkg.in/ini.v1`, `golang.org/x/mod` and
 - `Config.Version` and `ErrInvalidVersion` are removed (they needed `golang.org/x/mod/semver`). The
   current EditorConfig specification always applies.
 - The test helper `internal/assert` compares with `reflect.DeepEqual` instead of `go-cmp`.
+- `Compile` returns the compiled regular expression of a pattern, so callers can compile it once.
+- A pattern ending in `[` or `[!`, such as `a[`, no longer panics (operator precedence in `translate`).

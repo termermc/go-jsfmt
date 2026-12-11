@@ -953,6 +953,10 @@ func (n TemplateExpr) String() string {
 type GroupExpr struct {
 	Loc
 	X IExpr
+
+	// TypeCast is set by the formatter on parentheses that follow a type cast comment,
+	// /** @type {T} */ (x), which are part of the cast and kept.
+	TypeCast bool
 }
 
 func (n GroupExpr) String() string {

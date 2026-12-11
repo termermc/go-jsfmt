@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "jsfmt configuration",
-  "description": "Configuration file (jsfmt.json) for jsfmt, a JavaScript formatter. Every option is optional; an omitted option takes its default.",
+  "description": "Configuration file (jsfmt.json, or jsfmt.json5 in JSON5) for jsfmt, a JavaScript formatter. Every option is optional; an omitted option takes its default.",
   "type": "object",
   "properties": {
     "$schema": {
