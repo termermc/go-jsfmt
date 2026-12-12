@@ -1,24 +1,23 @@
-# go-jsfmt
+# jsfmt
 
-jsfmt is a JavaScript and JSON formatter written in Go, after [Prettier](https://prettier.io). It
-needs no Node.js: it is one Go program with no dependencies outside the standard library, which a
-Go module can run with `go tool`.
+`jsfmt` is a JavaScript formatter written in Go, à la [Prettier](https://prettier.io).
 
-It is meant for Go projects that serve plain JavaScript, written without a build step, and want
-to format it as Prettier would without installing Node. Its output follows Prettier 3.10.2:
-on a corpus of 1348 JavaScript files and 870 JSON files, it is identical under every option set
-tested. [docs/prettier.md](docs/prettier.md) lists where jsfmt differs from Prettier.
+It is designed as a mostly-compatible alternative to Prettier for Go projects that serve frontend JavaScript but don't 
+want to use Node.js.
+
+It supports almost all Prettier options and can convert most Prettier configs automatically.
+See [docs/prettier.md](docs/prettier.md) to learn the differences between `jsfmt` and Prettier.
 
 ## Installing
 
-As a tool of a Go module (Go 1.24 or later for `go get -tool`; jsfmt itself needs Go 1.26):
+The best way to install `jsfmt` is as a Go 1.24 tool in a project:
 
 ```sh
 go get -tool pkg.termer.net/jsfmt/cmd/jsfmt
 go tool jsfmt -w .
 ```
 
-Or as a command on its own:
+You can also install it globally:
 
 ```sh
 go install pkg.termer.net/jsfmt/cmd/jsfmt@latest
@@ -39,14 +38,12 @@ jsfmt -stdin-path src/settings.jsonc < settings.jsonc
 
 Paths can be files or directories.
 
-- **Directories** are walked for `.js`, `.mjs` and `.cjs` files, and with `-json` for the JSON
-  files listed under [JSON](#json). A walk skips `node_modules`, directories whose names start
-  with a dot, and what `.gitignore` and `.jsfmtignore` files exclude (see [Ignoring
-  files](#ignoring-files)).
-- **Files named** are formatted whatever their extension: in the language their name implies,
-  or else as JavaScript.
-- **Standard input** is used when no paths are given. It is JavaScript unless `-stdin-path` names
-  a file of another language; `-stdin-path` also decides which configuration applies.
+- **Directories** are walked for `.js`, `.mjs` and `.cjs` files, and with `-json` for the JSON files listed under
+  [JSON](#json). A walk skips `node_modules`, directories whose names start with a dot, and what `.gitignore` and
+  `.jsfmtignore` files exclude (see [Ignoring files](#ignoring-files)).
+- **Files named** are formatted whatever their extension: in the language their name implies, or else as JavaScript.
+- **Standard input** is used when no paths are given. It is JavaScript unless `-stdin-path` names a file of another
+  language; `-stdin-path` also decides which configuration applies.
 
 What jsfmt does with the result:
 
@@ -58,9 +55,8 @@ What jsfmt does with the result:
 | `-check` | as `-l`, and the exit status is 1 if any file is not formatted |
 | `-d` | the changes are printed as a unified diff, in place of the names of `-l` and `-check`; combine with `-check` for the exit status, or with `-w` to write as well |
 
-The exit status is 0 on success, 1 with `-check` if some files are not formatted, and 2 for
-invalid usage or an error with any file, such as a syntax error. Errors are printed as
-`path:line:column: message`.
+The exit status is 0 on success, 1 with `-check` if some files are not formatted, and 2 for invalid usage or an error
+with any file, such as a syntax error. Errors are printed as `path:line:column: message`.
 
 Other flags:
 
@@ -75,8 +71,8 @@ Other flags:
 | `-cursor-offset offset` | print on standard error where this byte offset of the input is in the output; single input only, not with `-w` |
 | `-j n` | format at most `n` files at once (default: the number of CPUs) |
 
-Each formatting option also has a flag, named as the option in kebab case: `-print-width 100`,
-`-single-quote`, `-semi=false`, `-trailing-comma es5`. Flags override every configuration file.
+Each formatting option also has a flag, named as the option in kebab case: `-print-width 100`, `-single-quote`,
+`-semi=false`, `-trailing-comma es5`. Flags override every configuration file.
 Run `jsfmt -h` for the full list.
 
 ## Options
@@ -103,8 +99,7 @@ Run `jsfmt -h` for the full list.
 The options mean what Prettier's options of the same names mean, except where
 [docs/prettier.md](docs/prettier.md#options) says otherwise.
 
-A pragma is a word in the first comment of a file, if it is a block comment (after an optional
-shebang line):
+A pragma is a word in the first comment of a file, if it is a block comment (after an optional shebang line):
 
 ```js
 /**
@@ -124,10 +119,9 @@ Each file's options come from these sources, each overriding the ones before it:
 
 ### jsfmt.json5 and jsfmt.json
 
-jsfmt uses the configuration file nearest to each file: the one in its directory, or else in the
-nearest parent directory that has one. Files further up are not merged in. `jsfmt.json5` is read
-as [JSON5](https://spec.json5.org), so it can have comments; in a directory that has both,
-`jsfmt.json5` is used, and jsfmt warns that `jsfmt.json` is ignored.
+jsfmt uses the configuration file nearest to each file: the one in its directory, or else in the nearest parent
+directory that has one. Files further up are not merged in. `jsfmt.json5` is read as [JSON5](https://json5.org), so it
+can have comments; in a directory that has both, `jsfmt.json5` is used, and jsfmt warns that `jsfmt.json` is ignored.
 
 ```json5
 {
@@ -144,19 +138,16 @@ as [JSON5](https://spec.json5.org), so it can have comments; in a directory that
 }
 ```
 
-[jsfmt.schema.json](jsfmt.schema.json) describes the file, for editors that check JSON against a
-schema. Unknown keys and invalid values are errors.
-
-`files` and `excludeFiles` take a pattern or a list of patterns, in the syntax of `.editorconfig`
-section names: `*`, `**`, `?`, `[abc]`, `[!abc]`, `{a,b}` and numeric ranges such as `{1..10}`. A
-pattern without a `/` matches a file name in any directory; a pattern with a `/` is matched
-against the path relative to the directory of the configuration file.
+`files` and `excludeFiles` take a pattern or a list of patterns, in the syntax of `.editorconfig` section names:
+`*`, `**`, `?`, `[abc]`, `[!abc]`, `{a,b}` and numeric ranges such as `{1..10}`. A pattern without a `/` matches a file
+name in any directory; a pattern with a `/` is matched against the path relative to the directory of the configuration
+file.
 
 ### .editorconfig
 
-jsfmt reads `.editorconfig` files from a file's directory up to the first one with `root = true`,
-or the root of the file system, following the [EditorConfig](https://editorconfig.org)
-specification. Like Prettier, it maps these properties:
+jsfmt reads `.editorconfig` files from a file's directory up to the first one with `root = true`, or the root of the
+file system, following the [EditorConfig](https://editorconfig.org) specification. Like Prettier, it maps these
+properties:
 
 | Property | Option |
 |---|---|
@@ -168,13 +159,13 @@ specification. Like Prettier, it maps these properties:
 
 ## Ignoring files
 
-A directory walk skips what `.gitignore` files exclude, following git's rules: the `.gitignore`
-files from the repository root down to each directory apply, and so does `.git/info/exclude`.
-The global excludes file is not read. Files named on the command line are formatted even if
-`.gitignore` excludes them. `-no-gitignore` turns this off.
+A directory walk skips what `.gitignore` files exclude, following git's rules: the `.gitignore` files from the
+repository root down to each directory apply, and so does `.git/info/exclude`.
+The global excludes file is not read. Files named on the command line are formatted even if `.gitignore` excludes them.
+`-no-gitignore` turns this off.
 
-`.jsfmtignore` files list files that are in the repository but should not be formatted, such as
-vendored or generated code:
+`.jsfmtignore` files list files that are in the repository but should not be formatted, such as vendored or generated
+code:
 
 ```gitignore
 static/vendor/
@@ -182,16 +173,16 @@ static/vendor/
 !static/vendor/ours.min.js
 ```
 
-They have the syntax of `.gitignore` files and apply the same way: every `.jsfmtignore` from the
-repository root down to a file's directory, with patterns relative to the directory of their
-file. Outside a git repository, those from the root of the file system down apply. Unlike
-`.gitignore`, they also apply to files and directories named on the command line, which jsfmt
-then skips without a message, or writes out unchanged when its output goes to standard output,
-and to standard input with `-stdin-path`, which is written out unchanged. That way an editor that formats a file on save leaves an ignored file alone.
+They have the syntax of `.gitignore` files and apply the same way: every `.jsfmtignore` from the repository root down to
+a file's directory, with patterns relative to the directory of their file. Outside a git repository, those from the root
+of the file system down apply. Unlike `.gitignore`, they also apply to files and directories named on the command line,
+which jsfmt then skips without a message, or writes out unchanged when its output goes to standard output, and to
+standard input with `-stdin-path`, which is written out unchanged. That way an editor that formats a file on save leaves
+an ignored file alone.
 
 ## JSON
 
-jsfmt formats JSON files in four ways, chosen by the file name as Prettier chooses its parser:
+jsfmt formats JSON files in four ways, chosen by the file name:
 
 | Language | Files | Formatting |
 |---|---|---|
@@ -220,8 +211,8 @@ Notes:
 
 After formatting a file, jsfmt parses the result and compares it with the original: the program
 (or JSON value) must be the same, apart from what formatting may change, such as quotes,
-parentheses and the spelling of numbers, and every comment must be kept. If not, jsfmt reports an
-`internal error` for that file and does not write it. Such an error is a bug in jsfmt.
+parentheses and the spelling of numbers, and every comment must be kept. If not, jsfmt reports an `internal error` for
+that file and does not write it. Such an error is a bug in jsfmt.
 
 ## Using jsfmt from Go
 
@@ -249,10 +240,9 @@ The formatting functions are safe to call from several goroutines at once.
 go list ./... | grep -v 'prettierconfig\|json5' | xargs go test
 ```
 
-The golden tests in `testdata/golden` format each input with each option set of
-`variants.json` and compare the result with the `.golden` file Prettier wrote. To write the
-`.golden` files again, after adding an input or an option set, with Prettier installed in some
-`node_modules`:
+The golden tests in `testdata/golden` format each input with each option set of `variants.json` and compare the result
+with the `.golden` file Prettier wrote. To write the `.golden` files again, after adding an input or an option set, with
+Prettier installed in some `node_modules`:
 
 ```sh
 node testdata/golden/update.mjs path/to/node_modules/prettier
@@ -260,13 +250,8 @@ node testdata/golden/update.mjs path/to/node_modules/prettier
 
 Node and Prettier are only needed for that: jsfmt never runs them.
 
-The end-to-end test in `cmd/jsfmt` builds the command and runs it in a project with every kind
-of file it reads (configuration, `.editorconfig`, ignore files, JavaScript and JSON), checking
-its output, exit statuses and the files it writes. `go test -short` skips it.
+The end-to-end test in `cmd/jsfmt` builds the command and runs it in a project with every kind of file it reads
+(configuration, `.editorconfig`, ignore files, JavaScript and JSON), checking its output, exit statuses and the files it
+writes. `go test -short` skips it.
 
-Code taken from other projects is listed, with its changes, in
-[internal/VENDORED.md](internal/VENDORED.md).
-
-## License
-
-MIT; see [LICENSE](LICENSE). Vendored code keeps its own license, in its directory.
+Code taken from other projects is listed, with its changes, in [internal/VENDORED.md](internal/VENDORED.md).
