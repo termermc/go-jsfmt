@@ -80,6 +80,9 @@ Both ignore pragmas in JSON files.
 | Invalid values | an error | an error |
 | Option flags | override configuration files (`--config-precedence cli-override`, the default) | always override configuration files |
 
+`jsfmt -from-prettier -w` converts a Prettier config into a `jsfmt.json5`, as the README
+describes, and copies `.prettierignore` to `.jsfmtignore`.
+
 In `overrides`, a pattern without a `/` matches a file name in any directory and a pattern with
 a `/` is relative to the configuration file's directory, in both. Patterns that use only `*`,
 `**`, `?`, `[...]`, `[!...]` and `{a,b}` mean the same in both. jsfmt also has numeric ranges
@@ -137,6 +140,7 @@ A directory named on the command line is walked even if its name starts with a d
 | none | `-j n`: how many files to format at once |
 | none | `-json`: include JSON files in directory walks |
 | none | `-no-gitignore` |
+| none | `-from-prettier`: convert a Prettier config into a `jsfmt.json5` |
 
 Behavior that differs:
 

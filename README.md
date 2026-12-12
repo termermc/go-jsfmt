@@ -8,6 +8,8 @@ want to use Node.js.
 It supports almost all Prettier options and can convert most Prettier configs automatically.
 See [docs/prettier.md](docs/prettier.md) to learn the differences between `jsfmt` and Prettier.
 
+You can even [convert your Prettier config](#converting-a-prettier-config) automatically.
+
 ## Installing
 
 The best way to install `jsfmt` is as a Go 1.24 tool in a project:
@@ -63,6 +65,7 @@ Other flags:
 | Flag | Meaning |
 |---|---|
 | `-config file` | use this `jsfmt.json5` or `jsfmt.json` for every file instead of the nearest one |
+| `-from-prettier` | convert a Prettier config into a `jsfmt.json5`; see [Converting a Prettier config](#converting-a-prettier-config) |
 | `-no-editorconfig` | ignore `.editorconfig` files |
 | `-no-gitignore` | in directories, also format files that `.gitignore` files exclude |
 | `-json` | in directories, also format JSON, JSONC and JSON5 files |
@@ -142,6 +145,38 @@ can have comments; in a directory that has both, `jsfmt.json5` is used, and jsfm
 `*`, `**`, `?`, `[abc]`, `[!abc]`, `{a,b}` and numeric ranges such as `{1..10}`. A pattern without a `/` matches a file
 name in any directory; a pattern with a `/` is matched against the path relative to the directory of the configuration
 file.
+
+### Converting a Prettier config
+
+`jsfmt -from-prettier` converts the Prettier config of a project into a `jsfmt.json5`:
+
+```sh
+jsfmt -from-prettier          # print the jsfmt.json5 for the Prettier config in this directory
+jsfmt -from-prettier -w       # write it next to the Prettier config
+jsfmt -from-prettier -w web   # the same for the Prettier config in web/
+jsfmt -from-prettier .prettierrc.mjs   # convert this file
+```
+
+- **What it reads.** In a directory, it finds the config Prettier would use there, in Prettier's
+  order: the `prettier` key of `package.json`, `.prettierrc` (if it is JSON), `.prettierrc.json`,
+  `.prettierrc.json5`, and the JavaScript configs (`.prettierrc.js`, `prettier.config.mjs` and
+  the other `.js`, `.mjs` and `.cjs` forms). Parent directories are not searched. A JavaScript
+  config is read without being run: its exported value must be written out with literals,
+  arrays, objects, spreads of those, and names of top-level declarations. YAML, TOML and
+  TypeScript configs, and configs that name a shared config package, are reported as
+  unsupported.
+- **What it writes.** The options the Prettier config sets, in the same order, with their
+  comments. `experimentalTernaries` and `experimentalOperatorPosition` become `ternaryStyle` and
+  `operatorPosition`.
+- **Warnings.** Whatever has no jsfmt counterpart is left out with a warning, with its line and
+  column: options such as `plugins` and `proseWrap`, and overrides only for files jsfmt does not
+  format, such as `*.md`.
+- **The ignore file.** With `-w`, a `.prettierignore` next to the config is copied to
+  `.jsfmtignore`, which has the same syntax.
+- **Nothing is replaced.** With `-w`, jsfmt refuses if `jsfmt.json5` or `jsfmt.json` already
+  exists there, and does not copy `.prettierignore` over an existing `.jsfmtignore`.
+
+The result is checked to be a valid jsfmt configuration before it is printed or written.
 
 ### .editorconfig
 

@@ -46,6 +46,12 @@ place of the file names of -l and -check; -check still sets the exit status.
 Options come from .editorconfig files, then the nearest jsfmt.json5 or jsfmt.json, then option
 flags.
 
+jsfmt -from-prettier [-w] [dir | file] converts a Prettier config into a jsfmt.json5: the one
+Prettier would use in dir (default: the current directory), or the file named. It prints the
+result, or with -w writes it next to the Prettier config and copies .prettierignore to
+.jsfmtignore. It never replaces an existing file. What jsfmt cannot express is reported as
+warnings.
+
 Flags:
 `
 
@@ -65,6 +71,7 @@ func Main(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io
 	fs.BoolVar(&c.diff, "d", false, "print the changes as a unified diff instead of the formatted output")
 	fs.StringVar(&c.resolver.ConfigFile, "config", "", "use this `jsfmt.json` or jsfmt.json5 for every file instead of the nearest one")
 	fs.BoolVar(&c.resolver.IgnoreEditorConfig, "no-editorconfig", false, "ignore .editorconfig files")
+	fs.BoolVar(&c.fromPrettier, "from-prettier", false, "convert the Prettier config in a directory (default .), or the one named, into a jsfmt.json5; with -w, write it there")
 	fs.BoolVar(&c.json, "json", false, "in directories, also format JSON, JSONC and JSON5 files")
 	fs.BoolVar(&c.noGitignore, "no-gitignore", false, "in directories, also format files that .gitignore files exclude")
 	fs.StringVar(&c.stdinPath, "stdin-path", "", "the `path` standard input is treated as for finding its options")
@@ -99,11 +106,22 @@ type command struct {
 	workers              int
 	noGitignore          bool
 	json                 bool
+	fromPrettier         bool
 	paths                []string
 	resolver             config.ResolverOptions
 }
 
 func (c *command) validate() error {
+	if c.fromPrettier {
+		switch {
+		case len(c.paths) > 1:
+			return errors.New("-from-prettier takes one directory or Prettier config file")
+		case c.list || c.check || c.diff || c.rangeStart != nil || c.rangeEnd != nil || c.cursor != nil ||
+			c.stdinPath != "" || c.resolver.ConfigFile != "" || c.resolver.Settings != (config.Settings{}):
+			return errors.New("-from-prettier can only be used with -w")
+		}
+		return nil
+	}
 	single := len(c.paths) == 0
 	if len(c.paths) == 1 {
 		info, err := os.Stat(c.paths[0])
@@ -125,6 +143,9 @@ func (c *command) validate() error {
 }
 
 func (c *command) run(ctx context.Context) int {
+	if c.fromPrettier {
+		return c.runFromPrettier()
+	}
 	c.resolver.Warn = func(err error) {
 		fmt.Fprintf(c.stderr, "jsfmt: warning: %v\n", err)
 	}
