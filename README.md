@@ -10,6 +10,49 @@ See [docs/prettier.md](docs/prettier.md) to learn the differences between `jsfmt
 
 You can even [convert your Prettier config](#converting-a-prettier-config) automatically.
 
+## TL;DR for Prettier Users
+
+Install `jsfmt` in your Go project:
+
+```bash
+go get -u tool pkg.termer.net/jsfmt/cmd/jsfmt
+```
+
+If you already use Prettier with `prettier.config.mjs`:
+
+```javascript
+export default /** @type {import('prettier').Config} */ ({
+	trailingComma: 'all',
+	tabWidth: 4,
+	useTabs: true,
+	semi: false,
+	singleQuote: true,
+	endOfLine: 'lf',
+})
+```
+
+Then convert it to `jsfmt.json5` automatically:
+
+```bash
+go tool jsfmt -from-prettier prettier.config.mjs > jsfmt.json5
+```
+
+And now you have:
+
+```json5
+{
+  $schema: "https://pkg.termer.net/jsfmt/jsfmt.schema.json", 
+  trailingComma: "all",
+  tabWidth: 4,
+  useTabs: true,
+  semi: false,
+  singleQuote: true,
+  endOfLine: "lf",
+}
+```
+
+Finally, run `go tool jsfmt -w .` to format all JS and JSON files in the current directory and its subdirectories.
+
 ## Installing
 
 The best way to install `jsfmt` is as a Go 1.24 tool in a project:
