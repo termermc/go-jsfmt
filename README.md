@@ -14,7 +14,7 @@ You can even [convert your Prettier config](#converting-a-prettier-config) autom
 
 Install `jsfmt` in your Go project:
 
-```bash
+```sh
 go get -u tool pkg.termer.net/jsfmt/cmd/jsfmt
 ```
 
@@ -33,7 +33,7 @@ export default /** @type {import('prettier').Config} */ ({
 
 Then convert it to `jsfmt.json5` automatically:
 
-```bash
+```sh
 go tool jsfmt -from-prettier prettier.config.mjs > jsfmt.json5
 ```
 
@@ -59,6 +59,8 @@ The best way to install `jsfmt` is as a Go 1.24 tool in a project:
 
 ```sh
 go get -tool pkg.termer.net/jsfmt/cmd/jsfmt
+
+# Call it
 go tool jsfmt -w .
 ```
 
@@ -66,6 +68,9 @@ You can also install it globally:
 
 ```sh
 go install pkg.termer.net/jsfmt/cmd/jsfmt@latest
+
+# Call it
+jsfmt -w .
 ```
 
 ## Using the command
