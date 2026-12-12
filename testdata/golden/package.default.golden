@@ -1,0 +1,32 @@
+{
+  "name": "golden-package",
+  "version": "1.0.0",
+  "description": "Printed as JSON.stringify does",
+  "scripts": {
+    "test": "node --test",
+    "build": "tsc"
+  },
+  "keywords": [],
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "a": "^1.0.0"
+  },
+  "nested": [
+    [
+      1,
+      2
+    ],
+    [
+      3,
+      4
+    ]
+  ],
+  "empty": {},
+  "num": -1.50
+}

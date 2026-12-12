@@ -238,10 +238,11 @@ func isQuoted(s []byte) bool {
 
 var escapedQuote = regexp.MustCompile(`\\(["'])`)
 
-// stringContent returns the content of a string literal with escaped quotes unescaped, which is
-// what changing its quotes can change.
+// stringContent returns the content of a string literal with escaped quotes unescaped and line
+// endings as \n, which is what changing its quotes and line endings can change.
 func stringContent(raw []byte) string {
-	return escapedQuote.ReplaceAllString(string(raw[1:len(raw)-1]), "$1")
+	// Line continuations stand for nothing, whatever line ending they use.
+	return escapedQuote.ReplaceAllString(string(normalizeNewlines(raw[1:len(raw)-1])), "$1")
 }
 
 func (c *comparer) literal(a, b *js.LiteralExpr) bool {

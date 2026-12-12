@@ -15,6 +15,7 @@ import (
 	"pkg.termer.net/jsfmt"
 	"pkg.termer.net/jsfmt/batch"
 	"pkg.termer.net/jsfmt/config"
+	"pkg.termer.net/jsfmt/internal/diff"
 )
 
 // Exit statuses of Main.
@@ -26,15 +27,24 @@ const (
 
 const usage = `usage: jsfmt [flags] [path ...]
 
-jsfmt formats JavaScript files. Paths can be files or directories; directories are walked
-for .js, .mjs and .cjs files, skipping node_modules, directories whose names start with a dot,
-and what .gitignore files exclude. Paths named are always formatted. With no paths, it formats
-standard input.
+jsfmt formats JavaScript and JSON files. Paths can be files or directories; directories are
+walked for .js, .mjs and .cjs files (and JSON, JSONC and JSON5 files with -json), skipping
+node_modules, directories whose names start with a dot, and what .gitignore files exclude.
+Paths named are formatted even if .gitignore files exclude them, in the language their name
+implies, or else as JavaScript. With no paths, it formats standard input, as JavaScript unless
+-stdin-path names another language.
 
-Without -w, -l or -check, the formatted output is written to standard output, which needs a
-single file or standard input.
+Files and directories that .jsfmtignore files exclude are never formatted, even when named; a
+file or standard input (by its -stdin-path) that is written to standard output is written out
+unchanged. .jsfmtignore files have the
+syntax of .gitignore files, and apply the same way, from the repository root down.
 
-Options come from .editorconfig files, then the nearest jsfmt.json or jsfmt.json5, then option flags.
+Without -w, -l, -check or -d, the formatted output is written to standard output, which needs a
+single file or standard input. With -d, the changes are written as a unified diff instead, in
+place of the file names of -l and -check; -check still sets the exit status.
+
+Options come from .editorconfig files, then the nearest jsfmt.json5 or jsfmt.json, then option
+flags.
 
 Flags:
 `
@@ -52,8 +62,10 @@ func Main(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io
 	fs.BoolVar(&c.write, "w", false, "write the result to each file instead of standard output")
 	fs.BoolVar(&c.list, "l", false, "list files whose formatting differs")
 	fs.BoolVar(&c.check, "check", false, "list files whose formatting differs, and exit with status 1 if there are any")
+	fs.BoolVar(&c.diff, "d", false, "print the changes as a unified diff instead of the formatted output")
 	fs.StringVar(&c.resolver.ConfigFile, "config", "", "use this `jsfmt.json` or jsfmt.json5 for every file instead of the nearest one")
 	fs.BoolVar(&c.resolver.IgnoreEditorConfig, "no-editorconfig", false, "ignore .editorconfig files")
+	fs.BoolVar(&c.json, "json", false, "in directories, also format JSON, JSONC and JSON5 files")
 	fs.BoolVar(&c.noGitignore, "no-gitignore", false, "in directories, also format files that .gitignore files exclude")
 	fs.StringVar(&c.stdinPath, "stdin-path", "", "the `path` standard input is treated as for finding its options")
 	fs.Var(optionalInt{&c.rangeStart}, "range-start", "format only from this byte `offset` (single input only)")
@@ -80,11 +92,13 @@ type command struct {
 	stdout, stderr io.Writer
 
 	write, list, check   bool
+	diff                 bool
 	stdinPath            string
 	rangeStart, rangeEnd *int
 	cursor               *int
 	workers              int
 	noGitignore          bool
+	json                 bool
 	paths                []string
 	resolver             config.ResolverOptions
 }
@@ -102,8 +116,8 @@ func (c *command) validate() error {
 		return errors.New("-range-start, -range-end and -cursor-offset need a single file or standard input")
 	case c.cursor != nil && c.write:
 		return errors.New("-cursor-offset cannot be used with -w")
-	case !c.write && !c.list && !c.check && !single:
-		return errors.New("several files or a directory cannot be written to standard output; use -w, -l or -check")
+	case !c.write && !c.list && !c.check && !c.diff && !single:
+		return errors.New("several files or a directory cannot be written to standard output; use -w, -l, -check or -d")
 	case c.stdinPath != "" && len(c.paths) > 0:
 		return errors.New("-stdin-path is only used with standard input")
 	}
@@ -120,7 +134,9 @@ func (c *command) run(ctx context.Context) int {
 		return ExitError
 	}
 
-	if len(c.paths) == 0 || c.rangeStart != nil || c.rangeEnd != nil || c.cursor != nil {
+	// Output to standard output is for a single input, which validate checks.
+	toStdout := !c.write && !c.list && !c.check && !c.diff
+	if len(c.paths) == 0 || toStdout || c.rangeStart != nil || c.rangeEnd != nil || c.cursor != nil {
 		return c.runSingle(resolver)
 	}
 
@@ -130,19 +146,13 @@ func (c *command) run(ctx context.Context) int {
 		Workers:         c.workers,
 		Write:           c.write,
 		IgnoreGitignore: c.noGitignore,
+		JSON:            c.json,
 		OnResult: func(r batch.FileResult) {
-			switch {
-			case r.Err != nil:
+			if r.Err != nil {
 				c.printError(r.Path, r.Err)
-			case c.list || c.check:
-				if r.Result.Changed {
-					fmt.Fprintln(c.stdout, r.Path)
-				}
-			case !c.write:
-				if _, err := c.stdout.Write(r.Result.Output); err != nil {
-					c.printError("", err)
-					failed = true
-				}
+			} else if err := c.show(r.Path, r.Source, r.Result); err != nil {
+				c.printError("", err)
+				failed = true
 			}
 		},
 	})
@@ -179,12 +189,54 @@ func (c *command) runSingle(resolver *config.Resolver) int {
 		return ExitError
 	}
 
-	opts, err := resolver.Resolve(path)
+	res, err := c.formatSingle(resolver, src, path)
 	if err != nil {
 		c.printError(name, err)
 		return ExitError
 	}
-	req := jsfmt.Request{Source: src, Options: opts, Cursor: -1}
+
+	if c.write && res.Changed {
+		info, err := os.Stat(path)
+		if err == nil {
+			err = os.WriteFile(path, res.Output, info.Mode().Perm())
+		}
+		if err != nil {
+			c.printError(name, err)
+			return ExitError
+		}
+	}
+	if err := c.show(name, src, res); err != nil {
+		c.printError("", err)
+		return ExitError
+	}
+	if c.cursor != nil {
+		fmt.Fprintln(c.stderr, res.Cursor)
+	}
+	if c.check && res.Changed {
+		return ExitUnchanged
+	}
+	return ExitOK
+}
+
+// formatSingle formats src, from the file at path, with a range or a cursor if given. A file
+// that .jsfmtignore files exclude is left as is.
+func (c *command) formatSingle(resolver *config.Resolver, src []byte, path string) (jsfmt.Result, error) {
+	cursor := -1
+	if c.cursor != nil {
+		cursor = *c.cursor
+	}
+	if batch.IsIgnored(path) {
+		return jsfmt.Result{Output: src, Cursor: cursor}, nil
+	}
+	opts, err := resolver.Resolve(path)
+	if err != nil {
+		return jsfmt.Result{}, err
+	}
+	lang := jsfmt.LanguageOf(path)
+	if lang == "" {
+		lang = jsfmt.JavaScript
+	}
+	req := jsfmt.Request{Source: src, Options: opts, Language: lang, Cursor: cursor}
 	if c.rangeStart != nil || c.rangeEnd != nil {
 		req.Range = &jsfmt.Range{Start: 0, End: len(src)}
 		if c.rangeStart != nil {
@@ -194,44 +246,26 @@ func (c *command) runSingle(resolver *config.Resolver) int {
 			req.Range.End = min(*c.rangeEnd, len(src))
 		}
 	}
-	if c.cursor != nil {
-		req.Cursor = *c.cursor
-	}
-	res, err := jsfmt.FormatRequest(req)
-	if err != nil {
-		c.printError(name, err)
-		return ExitError
-	}
+	return jsfmt.FormatRequest(req)
+}
 
+// show writes what the output flags ask for about the file name, whose source src formats to
+// res: a diff, its name if it changed, or the formatted output.
+func (c *command) show(name string, src []byte, res jsfmt.Result) error {
+	var err error
 	switch {
+	case c.diff:
+		if res.Changed {
+			_, err = c.stdout.Write(diff.Unified(name+".orig", name, src, res.Output))
+		}
 	case c.list || c.check:
 		if res.Changed {
-			fmt.Fprintln(c.stdout, name)
+			_, err = fmt.Fprintln(c.stdout, name)
 		}
-	case c.write:
-		if res.Changed {
-			info, err := os.Stat(path)
-			if err == nil {
-				err = os.WriteFile(path, res.Output, info.Mode().Perm())
-			}
-			if err != nil {
-				c.printError(name, err)
-				return ExitError
-			}
-		}
-	default:
-		if _, err := c.stdout.Write(res.Output); err != nil {
-			c.printError("", err)
-			return ExitError
-		}
+	case !c.write:
+		_, err = c.stdout.Write(res.Output)
 	}
-	if c.cursor != nil {
-		fmt.Fprintln(c.stderr, res.Cursor)
-	}
-	if c.check && res.Changed {
-		return ExitUnchanged
-	}
-	return ExitOK
+	return err
 }
 
 func (c *command) printError(name string, err error) {

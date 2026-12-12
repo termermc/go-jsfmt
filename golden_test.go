@@ -12,9 +12,9 @@ import (
 	"pkg.termer.net/jsfmt/config"
 )
 
-// TestGolden formats each testdata/golden/NAME.js with each option set VARIANT of
-// testdata/golden/variants.json, and compares the result with NAME.VARIANT.out, which Prettier
-// wrote (see testdata/golden/update.mjs).
+// TestGolden formats each testdata/golden/NAME.EXT, in the language of its name, with each
+// option set VARIANT of testdata/golden/variants.json, and compares the result with
+// NAME.VARIANT.golden, which Prettier wrote (see testdata/golden/update.mjs).
 func TestGolden(t *testing.T) {
 	dir := filepath.Join("testdata", "golden")
 	data, err := os.ReadFile(filepath.Join(dir, "variants.json"))
@@ -25,33 +25,52 @@ func TestGolden(t *testing.T) {
 	if err := json.Unmarshal(data, &variants); err != nil {
 		t.Fatal(err)
 	}
-	inputs, err := filepath.Glob(filepath.Join(dir, "*.js"))
-	if err != nil || len(inputs) == 0 {
-		t.Fatalf("no inputs: %v", err)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inputs []string
+	for _, e := range entries {
+		switch e.Name() {
+		case "variants.json", "update.mjs":
+			continue
+		}
+		if jsfmt.LanguageOf(e.Name()) != "" {
+			inputs = append(inputs, filepath.Join(dir, e.Name()))
+		}
+	}
+	if len(inputs) == 0 {
+		t.Fatal("no inputs")
 	}
 	for _, input := range inputs {
 		src, err := os.ReadFile(input)
 		if err != nil {
 			t.Fatal(err)
 		}
-		name := strings.TrimSuffix(filepath.Base(input), ".js")
+		base := filepath.Base(input)
+		name := strings.TrimSuffix(base, filepath.Ext(base))
+		lang := jsfmt.LanguageOf(base)
 		for variant, settings := range variants {
 			t.Run(name+"/"+variant, func(t *testing.T) {
-				want, err := os.ReadFile(filepath.Join(dir, name+"."+variant+".out"))
+				want, err := os.ReadFile(filepath.Join(dir, name+"."+variant+".golden"))
 				if err != nil {
 					t.Fatal(err)
 				}
 				opts := jsfmt.DefaultOptions()
 				settings.Apply(&opts)
-				got, err := jsfmt.Format(src, opts)
+				format := func(src []byte) ([]byte, error) {
+					res, err := jsfmt.FormatRequest(jsfmt.Request{Source: src, Options: opts, Language: lang, Cursor: -1})
+					return res.Output, err
+				}
+				got, err := format(src)
 				if err != nil {
 					t.Fatal(err)
 				}
 				if !bytes.Equal(got, want) {
-					t.Errorf("output differs from %s.%s.out at line %d", name, variant, firstDifferentLine(got, want))
+					t.Errorf("output differs from %s.%s.golden at line %d", name, variant, firstDifferentLine(got, want))
 				}
 				// Formatting is idempotent.
-				again, err := jsfmt.Format(got, opts)
+				again, err := format(got)
 				if err != nil {
 					t.Fatal(err)
 				}

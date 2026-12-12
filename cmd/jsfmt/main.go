@@ -1,4 +1,4 @@
-// Command jsfmt formats JavaScript files. Run "jsfmt -h" for usage.
+// Command jsfmt formats JavaScript and JSON files. Run "jsfmt -h" for usage.
 //
 // To use it as a tool in a Go module:
 //

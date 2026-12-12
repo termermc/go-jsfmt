@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"pkg.termer.net/jsfmt/internal/editorconfig"
@@ -18,7 +17,7 @@ import (
 const FileName = "jsfmt.json"
 
 // FileNameJSON5 is the name of the configuration file in JSON5 (https://spec.json5.org), which allows
-// comments. A directory may have one of FileName and FileNameJSON5, not both.
+// comments. In a directory with both, FileNameJSON5 is used and FileName is ignored.
 const FileNameJSON5 = "jsfmt.json5"
 
 // File is a jsfmt.json file, as described by jsfmt.schema.json.
@@ -112,9 +111,9 @@ func (f *File) validate() error {
 	return errors.Join(errs...)
 }
 
-// compilePattern compiles an EditorConfig pattern into a regular expression that matches a path
+// compilePattern compiles an EditorConfig pattern into a glob that matches a path
 // relative to the pattern's directory, with a leading /, such as "/src/a.js".
-func compilePattern(pattern string) (*regexp.Regexp, error) {
+func compilePattern(pattern string) (*editorconfig.Glob, error) {
 	if pattern == "" {
 		return nil, errors.New("empty pattern")
 	}

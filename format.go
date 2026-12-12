@@ -11,8 +11,12 @@ import (
 
 // Request is a source text to format, with its options.
 type Request struct {
-	Source  []byte  // the JavaScript source; not modified
+	Source  []byte  // the source text; not modified
 	Options Options // formatting options; see DefaultOptions
+
+	// Language is the language of Source; if "", it is JavaScript. LanguageOf finds it from a
+	// file name.
+	Language Language
 
 	// Range, if not nil, limits formatting to the part of Source that it covers.
 	Range *Range
@@ -56,7 +60,7 @@ func (s Skip) String() string {
 	return fmt.Sprintf("Skip(%d)", int(s))
 }
 
-// SyntaxError is a JavaScript syntax error in the source.
+// SyntaxError is a syntax error in the source, or a value that its JSON language does not allow.
 type SyntaxError struct {
 	Message string
 	Offset  int    // byte offset in the source
@@ -96,10 +100,46 @@ func FormatRequest(req Request) (Result, error) {
 		cursor = -1
 	}
 	unchanged := Result{Output: req.Source, Cursor: cursor}
+	lang := req.Language
+	switch {
+	case lang == "":
+		lang = JavaScript
+	case lang != JavaScript && !lang.IsJSON():
+		return Result{}, fmt.Errorf("unknown language %q", lang)
+	}
 
 	// The parser writes a NUL past the end of its input when there is room, so give it a copy.
 	src := make([]byte, len(req.Source), len(req.Source)+1)
 	copy(src, req.Source)
+
+	// As in Prettier, a range that covers the whole source formats it all, and an empty range
+	// leaves it unchanged.
+	rng := req.Range
+	if rng != nil && rng.Start <= bomLen(src) && rng.End >= len(src) {
+		rng = nil
+	}
+	if rng != nil && rng.Start == rng.End && len(src) > 0 {
+		return unchanged, nil
+	}
+	eol := lineEnding(src, opts.EndOfLine)
+
+	// Pragmas do not apply to JSON, which has no place for them.
+	if lang.IsJSON() {
+		if len(bytes.TrimSpace(src)) == 0 {
+			return Result{Output: []byte{}, Changed: len(src) > 0, Cursor: min(cursor, 0)}, nil
+		}
+		var out []byte
+		var err error
+		if rng == nil {
+			out, cursor, err = formatJSON(src, lang, opts, eol, cursor, 0)
+		} else {
+			out, cursor, err = formatJSONRange(src, lang, opts, eol, *rng, cursor)
+		}
+		if err != nil {
+			return Result{}, err
+		}
+		return Result{Output: out, Changed: !bytes.Equal(out, req.Source), Cursor: cursor}, nil
+	}
 
 	ast, err := js.Parse(parse.NewInputBytes(src), js.Options{})
 	if err != nil {
@@ -120,17 +160,6 @@ func FormatRequest(req Request) (Result, error) {
 		return unchanged, nil
 	}
 
-	// As in Prettier, a range that covers the whole source formats it all, and an empty range
-	// leaves it unchanged.
-	rng := req.Range
-	if rng != nil && rng.Start <= bomLen(src) && rng.End >= len(src) {
-		rng = nil
-	}
-	if rng != nil && rng.Start == rng.End && len(src) > 0 {
-		return unchanged, nil
-	}
-
-	eol := lineEnding(src, opts.EndOfLine)
 	var out []byte
 	if rng == nil {
 		out, cursor, err = printProgram(src, ast, opts, eol, cursor, 0)

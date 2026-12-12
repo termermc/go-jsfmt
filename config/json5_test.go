@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"pkg.termer.net/jsfmt"
@@ -34,12 +35,18 @@ func TestJSON5File(t *testing.T) {
   ],
 }
 `)
-	write("both/jsfmt.json", `{}`)
-	write("both/jsfmt.json5", `{}`)
+	write("both/jsfmt.json", `{"semi": false}`)
+	write("both/jsfmt.json5", `{printWidth: 60}`)
 	write("bad/jsfmt.json5", "{\n  semi: no,\n}")
 	write("invalid/jsfmt.json5", `{semi: "yes"}`)
 
-	r, err := NewResolver(ResolverOptions{IgnoreEditorConfig: true})
+	var warnings []string
+	var mu sync.Mutex
+	r, err := NewResolver(ResolverOptions{IgnoreEditorConfig: true, Warn: func(err error) {
+		mu.Lock()
+		defer mu.Unlock()
+		warnings = append(warnings, err.Error())
+	}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -54,13 +61,29 @@ func TestJSON5File(t *testing.T) {
 	}
 
 	for _, tt := range []struct{ file, want string }{
-		{"both/a.js", "both jsfmt.json and jsfmt.json5 exist"},
 		{"bad/a.js", filepath.Join("bad", "jsfmt.json5") + ":2:9: no is not allowed in JSON5"},
 		{"invalid/a.js", filepath.Join("invalid", "jsfmt.json5")},
 	} {
 		if _, err := r.Resolve(filepath.Join(dir, tt.file)); err == nil || !strings.Contains(err.Error(), tt.want) {
 			t.Errorf("Resolve(%s): error %v, want %q", tt.file, err, tt.want)
 		}
+	}
+
+	// With both files, jsfmt.json5 is used, and the jsfmt.json it hides is reported once.
+	for _, name := range []string{"both/a.js", "both/b.js", "both/sub/c.js"} {
+		o, err := r.Resolve(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := jsfmt.DefaultOptions()
+		want.PrintWidth = 60
+		if o != want {
+			t.Errorf("%s: options = %+v, want %+v", name, o, want)
+		}
+	}
+	wantWarning := filepath.Join(dir, "both", "jsfmt.json") + " is ignored because jsfmt.json5 exists"
+	if len(warnings) != 1 || warnings[0] != wantWarning {
+		t.Errorf("warnings = %q, want [%q]", warnings, wantWarning)
 	}
 
 	if _, err := LoadFile(filepath.Join(dir, "root/jsfmt.json5")); err != nil {

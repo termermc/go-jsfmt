@@ -8,6 +8,7 @@ Some code in this directory is vendored from other projects and subsequently mod
 | `internal/parse` | [tdewolff/parse](https://github.com/tdewolff/parse) root package | same | `input.go`, `error.go`, `position.go`, `util.go` |
 | `internal/parse/buffer` | [tdewolff/parse](https://github.com/tdewolff/parse) `buffer/` | same | `reader.go` |
 | `internal/editorconfig` | [editorconfig/editorconfig-core-go](https://github.com/editorconfig/editorconfig-core-go) | `d67ff443dda39a3d5d5baaaafedccc02a4a14d9b` (v2.6.5, 2026-09-16) | root package `.go` files except `cmd/`, `testdata/`, `internal/assert/assert.go`, `LICENSE` |
+| `internal/editorconfig/testdata/core` | [editorconfig/editorconfig-core-test](https://github.com/editorconfig/editorconfig-core-test) | `895b3a65d0d823dbd0acf2bc402376381995d1b1` (2025-04-21) | `glob/`, `parser/` and `LICENSE.txt`, unchanged |
 | `internal/test` | [tdewolff/test](https://github.com/tdewolff/test) | `bbd0898f6a57f3299401aa97ab1b0e3b17ac5d08` | `test.go`, `readers.go`, `writers.go` |
 
 
@@ -42,5 +43,12 @@ The changes remove the dependencies on `gopkg.in/ini.v1`, `golang.org/x/mod` and
 - `Config.Version` and `ErrInvalidVersion` are removed (they needed `golang.org/x/mod/semver`). The
   current EditorConfig specification always applies.
 - The test helper `internal/assert` compares with `reflect.DeepEqual` instead of `go-cmp`.
-- `Compile` returns the compiled regular expression of a pattern, so callers can compile it once.
+- `Compile` returns a compiled pattern, a `Glob`, so callers can compile it once.
 - A pattern ending in `[` or `[!`, such as `a[`, no longer panics (operator precedence in `translate`).
+- A numeric range such as `{1..10}` is matched with one group whose number is checked against the
+  range after the match, as in the C core, instead of with every number of the range: `{0..2000000}`
+  took 4 s to compile. As in the C core, a number with leading zeros does not match.
+- Whether braces are paired is decided as in the C core: escaped braces do not count, and a `}`
+  before its `{` makes every brace literal. Upstream counted `{` and `{{` with regular expressions.
+- `core_test.go`, written for this project, runs the glob and parser cases of the EditorConfig core
+  test suite from `testdata/core`.

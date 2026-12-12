@@ -4,21 +4,20 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 )
 
 // CachedParser implements the Parser interface but caches the definition and
 // the regular expressions.
 type CachedParser struct {
 	editorconfigs map[string]*Editorconfig
-	regexps       map[string]*regexp.Regexp
+	regexps       map[string]*Glob
 }
 
 // NewCachedParser initializes the CachedParser.
 func NewCachedParser() *CachedParser {
 	return &CachedParser{
 		editorconfigs: make(map[string]*Editorconfig),
-		regexps:       make(map[string]*regexp.Regexp),
+		regexps:       make(map[string]*Glob),
 	}
 }
 
@@ -73,11 +72,9 @@ func (parser *CachedParser) ParseIniGraceful(filename string) (*Editorconfig, er
 func (parser *CachedParser) FnmatchCase(selector string, filename string) (bool, error) {
 	r, ok := parser.regexps[selector]
 	if !ok {
-		p := translate(selector)
-
 		var err error
 
-		r, err = regexp.Compile(fmt.Sprintf("^%s$", p))
+		r, err = Compile(selector)
 		if err != nil {
 			return false, fmt.Errorf("error compiling selector %q: %w", selector, err)
 		}

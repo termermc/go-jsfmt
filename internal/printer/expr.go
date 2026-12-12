@@ -14,7 +14,7 @@ func (p *printer) expr(n js.INode) doc.Doc {
 	case *js.Var:
 		return txt(string(n.Data))
 	case *js.LiteralExpr:
-		return txt(p.literal(n))
+		return literalText(p.literal(n)) // a line continuation breaks the groups around it
 	case *js.UnaryExpr:
 		return p.unary(n)
 	case *js.BinaryExpr:
@@ -93,6 +93,8 @@ func (p *printer) literal(n *js.LiteralExpr) string {
 // str prints a string literal with the preferred quotes, unless they need more escapes than
 // the other quotes.
 func (p *printer) str(raw string) string {
+	// A line continuation ends in the line ending the output uses.
+	raw = lfOnly(raw)
 	content := raw[1 : len(raw)-1]
 	preferred, alternate := byte('"'), byte('\'')
 	if p.opts.SingleQuote {
@@ -103,6 +105,11 @@ func (p *printer) str(raw string) string {
 	enclosing := preferred
 	if np > na {
 		enclosing = alternate
+	}
+	// JSON has double quotes; JSON5 with quoteProps preserve and double quotes keeps them too,
+	// as Prettier does.
+	if p.jsonQuotes() || p.opts.JSON == JSON5 && p.opts.QuoteProps == "preserve" && !p.opts.SingleQuote {
+		enclosing = '"'
 	}
 	if raw[0] == enclosing {
 		return raw
@@ -489,4 +496,13 @@ func isLogical(op js.TokenType) bool {
 // opString returns the operator's text.
 func opString(op js.TokenType) string {
 	return op.String()
+}
+
+// lfOnly replaces \r\n and \r in s with \n, which the document printer writes as the line
+// ending of the output.
+func lfOnly(s string) string {
+	if !strings.ContainsRune(s, '\r') {
+		return s
+	}
+	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
 }

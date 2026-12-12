@@ -1,0 +1,36 @@
+{
+  "name": "golden",
+  "version": "1.0.0",
+  "private": true,
+  // Comments are kept in .json files, as tsconfig.json needs.
+  "compilerOptions": {
+    "target": "ES2022",
+    "strict": true,
+    "paths": { "@/*": ["./src/*"] }
+  },
+  "single": "quotes become double",
+  "unquoted": "keys get quoted",
+  "numbers": [
+    1, 2.5, -3, 1e5, 0.5, 5, 1e-7, 0,
+    100, 2000, 30000, 400000, 5000000,
+    60000000, 700000000
+  ],
+  "nested": {
+    "deeper": {
+      "deepest": [
+        { "a": 1 },
+        { "b": [true, false, null] }
+      ],
+      "empty": {},
+      "list": []
+    }
+  },
+  "escapes": "tab\there \"quoted\" é \/ \\",
+  "a long string value that takes up most of the line": "and another long string value here",
+  "trailing": [
+    1, 2, 3
+  ] /* block comment */,
+  "multiline": {
+    "kept": "broken because of the line break after the brace"
+  }
+}

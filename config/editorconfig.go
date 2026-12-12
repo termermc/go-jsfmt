@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -18,8 +17,8 @@ const editorconfigName = ".editorconfig"
 
 // ecSection is a section of an .editorconfig file.
 type ecSection struct {
-	dir     string         // directory of the file
-	pattern *regexp.Regexp // compiled section name
+	dir     string             // directory of the file
+	pattern *editorconfig.Glob // compiled section name
 	props   map[string]string
 }
 

@@ -120,3 +120,46 @@ func TestMatcherOutsideRepository(t *testing.T) {
 		t.Error("the .gitignore of the directory does not apply outside a repository")
 	}
 }
+
+func TestFileMatcher(t *testing.T) {
+	root := t.TempDir()
+	write := func(name, content string) {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("repo/.git/HEAD", "ref: refs/heads/main\n")
+	write("repo/.git/info/exclude", "excluded.js\n")
+	write("repo/.gitignore", "gitignored.js\n")
+	write("repo/.fmtignore", "vendor/\n*.min.js\n")
+	write("repo/src/.fmtignore", "!keep.min.js\n")
+	write("outside/.fmtignore", "gen/\n")
+
+	m := NewFileMatcher(filepath.Join(root, "repo", "src"), ".fmtignore")
+	for _, tt := range []struct {
+		path string
+		want bool
+	}{
+		{"repo/src/a.js", false},
+		{"repo/src/a.min.js", true},
+		{"repo/src/keep.min.js", false},
+		{"repo/src/vendor/lib.js", true}, // a parent directory is excluded
+		{"repo/src/vendor/deep/x.js", true},
+		{"repo/src/excluded.js", false}, // .git/info/exclude is for .gitignore only
+		{"repo/src/gitignored.js", false},
+	} {
+		if got := m.IgnoredPath(filepath.Join(root, filepath.FromSlash(tt.path)), false); got != tt.want {
+			t.Errorf("IgnoredPath(%s) = %v, want %v", tt.path, got, tt.want)
+		}
+	}
+
+	// Outside a repository, the files of parent directories apply to a file named alone.
+	m = NewFileMatcher(filepath.Join(root, "outside", "gen", "sub"), ".fmtignore")
+	if !m.IgnoredPath(filepath.Join(root, "outside", "gen", "sub", "a.js"), false) {
+		t.Error("outside a repository: the file of a parent directory does not apply")
+	}
+}

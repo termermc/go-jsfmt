@@ -129,6 +129,9 @@ func (p *printer) chooseLayout(n js.INode, kind assignKind, left doc.Doc, right 
 			return layoutNeverBreakAfterOperator
 		}
 	}
+	if p.opts.JSON != "" {
+		return layoutNeverBreakAfterOperator // a value stays on the line of its key
+	}
 	canBreakLeft := doc.CanBreak(left)
 	if (kind == assignExpr || kind == assignDeclarator) && isComplexDestructuring(n) {
 		return layoutBreakLHS

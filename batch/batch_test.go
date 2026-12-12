@@ -186,3 +186,56 @@ func TestRunGitignore(t *testing.T) {
 		t.Errorf("files with IgnoreGitignore:\n got %s\nwant %s", got, want)
 	}
 }
+
+func TestRunJSON(t *testing.T) {
+	dir := writeFiles(t, map[string]string{
+		"a.js":              "a\n",
+		"data.json":         `{"a":1}`,
+		"settings.jsonc":    "{\"a\":[1,],}",
+		"config.json5":      "{'a':1}",
+		"package.json":      `{"a":[1]}`,
+		"package-lock.json": `{"a":[1]}`,
+		"yarn.lock":         "x\n",
+		"notes.txt":         "x\n",
+		"named.txt.json5":   "{a:1}",
+	})
+	rel := func(results map[string]FileResult) string {
+		var out []string
+		for p := range results {
+			r, _ := filepath.Rel(dir, p)
+			out = append(out, filepath.ToSlash(r))
+		}
+		sort.Strings(out)
+		return strings.Join(out, " ")
+	}
+
+	// JSON files are walked only with Options.JSON, but named files are formatted anyway.
+	_, results := run(t, []string{dir, filepath.Join(dir, "data.json")}, Options{})
+	if got, want := rel(results), "a.js data.json"; got != want {
+		t.Errorf("files without JSON:\n got %s\nwant %s", got, want)
+	}
+
+	_, results = run(t, []string{dir}, Options{JSON: true})
+	if got, want := rel(results), "a.js config.json5 data.json named.txt.json5 package-lock.json package.json settings.jsonc"; got != want {
+		t.Errorf("files with JSON:\n got %s\nwant %s", got, want)
+	}
+	for name, want := range map[string]string{
+		"data.json":      "{ \"a\": 1 }\n",
+		"settings.jsonc": "{ \"a\": [1] }\n",
+		"config.json5":   "{ a: 1 }\n",
+		"package.json":   "{\n  \"a\": [\n    1\n  ]\n}\n",
+	} {
+		r := results[filepath.Join(dir, name)]
+		if r.Err != nil {
+			t.Errorf("%s: %v", name, r.Err)
+		} else if got := string(r.Result.Output); got != want {
+			t.Errorf("%s:\n got %q\nwant %q", name, got, want)
+		}
+	}
+
+	// A named file with an unknown extension is JavaScript.
+	_, results = run(t, []string{filepath.Join(dir, "notes.txt")}, Options{})
+	if r := results[filepath.Join(dir, "notes.txt")]; r.Err != nil || string(r.Result.Output) != "x;\n" {
+		t.Errorf("notes.txt: %q, %v", r.Result.Output, r.Err)
+	}
+}

@@ -22,6 +22,8 @@ func TestMain(t *testing.T) {
 	a := write("src/a.js", "a = 1  \n\n\n\nb = 2")
 	write("src/b.js", "ok;\n")
 	bad := write("bad.js", "x = (\n")
+	write("src/.jsfmtignore", "vendor/\n")
+	lib := write("src/vendor/lib.js", "lib  \n")
 	src := filepath.Join(dir, "src")
 
 	tests := []struct {
@@ -36,7 +38,7 @@ func TestMain(t *testing.T) {
 		{"list", []string{"-l", src}, "", ExitOK, a + "\n", ""},
 		{"check", []string{"-check", src}, "", ExitUnchanged, a + "\n", ""},
 		{"check stdin", []string{"-check"}, "a;\n", ExitOK, "", ""},
-		{"directory to stdout", []string{src}, "", ExitError, "", "use -w, -l or -check"},
+		{"directory to stdout", []string{src}, "", ExitError, "", "use -w, -l, -check or -d"},
 		{"syntax error", []string{bad}, "", ExitError, "", bad + ":2:1: unexpected EOF in expression"},
 		{"option flags", []string{"-end-of-line", "crlf", "-insert-pragma"}, "a\n", ExitOK, "/** @format */\r\n\r\na;\r\n", ""},
 		{"invalid option flag", []string{"-trailing-comma", "some"}, "a\n", ExitError, "", `trailingComma: invalid value "some"`},
@@ -46,6 +48,14 @@ func TestMain(t *testing.T) {
 		{"write needs paths", []string{"-w"}, "", ExitError, "", "-w needs paths"},
 		{"missing file", []string{"-l", filepath.Join(dir, "nope.js")}, "", ExitError, "", "no such file"},
 		{"help", []string{"-h"}, "", ExitOK, "", "usage: jsfmt"},
+		{"diff stdin", []string{"-d"}, "a\n", ExitOK, "diff <standard input>.orig <standard input>\n--- <standard input>.orig\n+++ <standard input>\n@@ -1,1 +1,1 @@\n-a\n+a;\n", ""},
+		{"diff unchanged", []string{"-d"}, "a;\n", ExitOK, "", ""},
+		{"diff directory", []string{"-d", "-check", src}, "", ExitUnchanged, "diff " + a + ".orig " + a + "\n--- " + a + ".orig\n+++ " + a + "\n@@ -1,5 +1,3 @@\n-a = 1  \n-\n-\n+a = 1;\n \n-b = 2\n\\ No newline at end of file\n+b = 2;\n", ""},
+		{"ignored named file", []string{"-l", lib}, "", ExitOK, "", ""},
+		{"ignored named file to stdout", []string{lib}, "", ExitOK, "lib  \n", ""},
+		{"ignored named directory", []string{"-l", filepath.Join(src, "vendor")}, "", ExitOK, "", ""},
+		{"ignored stdin path", []string{"-stdin-path", lib}, "x  \n", ExitOK, "x  \n", ""},
+		{"ignored file with a cursor", []string{"-cursor-offset", "2", lib}, "", ExitOK, "lib  \n", "2\n"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -70,6 +80,9 @@ func TestMain(t *testing.T) {
 	}
 	if data, _ := os.ReadFile(a); string(data) != "a = 1;\n\nb = 2;\n" {
 		t.Errorf("-w wrote %q", data)
+	}
+	if data, _ := os.ReadFile(lib); string(data) != "lib  \n" {
+		t.Errorf("-w wrote the ignored file: %q", data)
 	}
 	if code := Main(context.Background(), []string{"-check", src}, nil, &out, &out); code != ExitOK {
 		t.Errorf("-check after -w: %d %q", code, out.String())

@@ -87,7 +87,7 @@ func (p *printer) printNode(n js.INode) doc.Doc {
 	case *js.ExprStmt:
 		return p.exprStmt(n)
 	case *js.DirectivePrologueStmt:
-		return cat(txt(p.directive(string(n.Value))), p.semi())
+		return cat(literalText(p.directive(string(n.Value))), p.semi())
 	case *js.VarDecl:
 		return p.varDecl(n)
 	case *js.IfStmt:
@@ -199,6 +199,7 @@ func (p *printer) inStatementList() bool {
 // directive prints a directive such as "use strict" with the preferred quotes, unless it
 // contains quotes.
 func (p *printer) directive(raw string) string {
+	raw = lfOnly(raw)
 	content := raw[1 : len(raw)-1]
 	if strings.ContainsAny(content, `"'`) {
 		return raw

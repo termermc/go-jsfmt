@@ -2,8 +2,9 @@
 //
 //	node testdata/golden/update.mjs path/to/node_modules/prettier
 //
-// For each input NAME.js and each option set VARIANT in variants.json, it writes
-// NAME.VARIANT.out. Options use jsfmt's names; they are translated to Prettier's.
+// For each input NAME.EXT and each option set VARIANT in variants.json, it writes
+// NAME.VARIANT.golden. Options use jsfmt's names; they are translated to Prettier's. Prettier
+// chooses its parser by the file name, as jsfmt chooses the language.
 import fs from "node:fs";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -17,8 +18,8 @@ if (!prettierDir) {
 const prettier = await import(pathToFileURL(path.join(prettierDir, "index.mjs")).href);
 const variants = JSON.parse(fs.readFileSync(path.join(dir, "variants.json"), "utf8"));
 
-function prettierOptions(options) {
-  const out = { parser: "babel" };
+function prettierOptions(file, options) {
+  const out = { filepath: file };
   for (const [key, value] of Object.entries(options)) {
     if (key === "ternaryStyle") out.experimentalTernaries = value === "curious";
     else if (key === "operatorPosition") out.experimentalOperatorPosition = value;
@@ -27,10 +28,11 @@ function prettierOptions(options) {
   return out;
 }
 
-for (const file of fs.readdirSync(dir).filter((f) => f.endsWith(".js")).sort()) {
+const inputs = /\.(js|json|jsonc|json5)$/;
+for (const file of fs.readdirSync(dir).filter((f) => inputs.test(f) && f !== "variants.json").sort()) {
   const src = fs.readFileSync(path.join(dir, file), "utf8");
   for (const [name, options] of Object.entries(variants)) {
-    const out = await prettier.format(src, prettierOptions(options));
-    fs.writeFileSync(path.join(dir, `${file.slice(0, -3)}.${name}.out`), out);
+    const out = await prettier.format(src, prettierOptions(file, options));
+    fs.writeFileSync(path.join(dir, `${path.parse(file).name}.${name}.golden`), out);
   }
 }

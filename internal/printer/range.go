@@ -1,6 +1,7 @@
 package printer
 
 import (
+	"slices"
 	"strings"
 	"unicode"
 
@@ -20,20 +21,17 @@ func SourceRange(src []byte, ast *js.AST, start, end int) (int, int, bool) {
 	p := &printer{src: src, childCache: map[js.INode][]js.INode{}}
 	p.root = &ast.BlockStmt
 
-	text := string(src[start:end])
-	trimmed := strings.TrimLeftFunc(text, isJSSpace)
-	allSpace := trimmed == ""
-	if !allSpace {
-		start += len(text) - len(trimmed)
-		end = start + len(strings.TrimRightFunc(trimmed, isJSSpace))
+	isStatement := func(n, parent js.INode, isStart bool) bool {
+		return n != js.INode(p.root) && isSourceElement(n, parent, isStart)
 	}
-	startNodes := p.nodeAtOffset(p.root, start, nil, true)
+	start, end, allSpace := contractRange(src, start, end)
+	startNodes := p.nodeAtOffset(p.root, start, nil, true, isStatement)
 	if startNodes == nil {
 		return 0, 0, false
 	}
 	endNodes := startNodes
 	if !allSpace {
-		endNodes = p.nodeAtOffset(p.root, end, nil, false)
+		endNodes = p.nodeAtOffset(p.root, end, nil, false, isStatement)
 		if endNodes == nil {
 			return 0, 0, false
 		}
@@ -43,22 +41,79 @@ func SourceRange(src []byte, ast *js.AST, start, end int) (int, int, bool) {
 	return min(s.Start, e.Start), max(s.End, e.End), true
 }
 
+// SourceRangeJSON widens the range [start, end) of a JSON document to the innermost value
+// that holds both its ends, as Prettier does for JSON. src and ast are as for Options.JSON. ok
+// is false if the range has no value, and whole is true if it is the whole document.
+func SourceRangeJSON(src []byte, ast *js.AST, start, end int) (s, e int, whole, ok bool) {
+	if end <= start {
+		return 0, 0, false, false
+	}
+	p := &printer{src: src, childCache: map[js.INode][]js.INode{}}
+	p.root = &ast.BlockStmt
+	isValue := func(n, _ js.INode, _ bool) bool {
+		switch n := n.(type) {
+		case *js.ObjectExpr, *js.ArrayExpr, *js.UnaryExpr, *js.TemplateExpr:
+			return true
+		case *js.LiteralExpr:
+			return n.TokenType != js.PrivateIdentifierToken
+		case *js.BlockStmt:
+			return n == p.root
+		}
+		return false
+	}
+	start, end, allSpace := contractRange(src, start, end)
+	startNodes := p.nodeAtOffset(p.root, start, nil, true, isValue)
+	if startNodes == nil {
+		return 0, 0, false, false
+	}
+	endNodes := startNodes
+	if !allSpace {
+		endNodes = p.nodeAtOffset(p.root, end, nil, false, isValue)
+		if endNodes == nil {
+			return 0, 0, false, false
+		}
+	}
+	for _, n := range startNodes {
+		if !isValue(n, nil, false) || !slices.Contains(endNodes, n) {
+			continue
+		}
+		if n == js.INode(p.root) {
+			return 0, 0, true, true
+		}
+		loc := n.Location()
+		return loc.Start, loc.End, false, true
+	}
+	return 0, 0, true, true
+}
+
+// contractRange contracts [start, end) to its first and last characters other than whitespace,
+// unless it has only whitespace.
+func contractRange(src []byte, start, end int) (int, int, bool) {
+	text := string(src[start:end])
+	trimmed := strings.TrimLeftFunc(text, isJSSpace)
+	if trimmed == "" {
+		return start, end, true
+	}
+	start += len(text) - len(trimmed)
+	return start, start + len(strings.TrimRightFunc(trimmed, isJSSpace)), false
+}
+
 // isJSSpace reports whether r matches \s in a JavaScript regular expression.
 func isJSSpace(r rune) bool {
 	return unicode.IsSpace(r) || r == 0xFEFF
 }
 
-// nodeAtOffset returns the innermost source element that contains offset, followed by its
-// ancestors, innermost first. A range does not start at the end of a node, nor end at its
-// start.
-func (p *printer) nodeAtOffset(n js.INode, offset int, ancestors []js.INode, isStart bool) []js.INode {
+// nodeAtOffset returns the innermost node that contains offset and for which isElement is
+// true, followed by its ancestors, innermost first. A range does not start at the end of a
+// node, nor end at its start. isElement gets the node, its parent and isStart.
+func (p *printer) nodeAtOffset(n js.INode, offset int, ancestors []js.INode, isStart bool, isElement func(n, parent js.INode, isStart bool) bool) []js.INode {
 	loc := n.Location()
 	if offset > loc.End || offset < loc.Start || !isStart && offset == loc.Start || isStart && offset == loc.End {
 		return nil
 	}
 	nodes := append([]js.INode{n}, ancestors...)
 	for _, c := range p.commentChildren(n) {
-		if found := p.nodeAtOffset(c, offset, nodes, isStart); found != nil {
+		if found := p.nodeAtOffset(c, offset, nodes, isStart, isElement); found != nil {
 			return found
 		}
 	}
@@ -66,7 +121,7 @@ func (p *printer) nodeAtOffset(n js.INode, offset int, ancestors []js.INode, isS
 	if len(ancestors) > 0 {
 		parent = ancestors[0]
 	}
-	if n != js.INode(p.root) && isSourceElement(n, parent, isStart) {
+	if isElement(n, parent, isStart) {
 		return nodes
 	}
 	return nil

@@ -28,6 +28,10 @@ type Options struct {
 	CuriousTernaries bool   // ternaryStyle: curious
 	OperatorAtStart  bool   // operatorPosition: start
 
+	// JSON, if set, prints a JSON document: src holds one parenthesized value, which is
+	// printed without the parentheses. It is one of the JSON constants.
+	JSON string
+
 	// Alignment is the width of the indentation of the code around a range being formatted.
 	// Lines after the first are indented by it; the output starts with a newline and
 	// indentation that the caller trims.
@@ -52,7 +56,20 @@ func PrintCursor(src []byte, ast *js.AST, opts Options, cursor int) (string, int
 	if cursor >= 0 && bytes.IndexByte(src, 0) < 0 {
 		p.cursorLocation(cursor)
 	}
-	d := p.program(ast)
+	var d doc.Doc
+	if opts.JSON != "" {
+		v, err := jsonValue(ast)
+		if err != nil {
+			return "", -1, err
+		}
+		if opts.JSON == JSONStringify {
+			d = cat(p.stringify(v, false), hardline)
+		} else {
+			d = cat(p.print(v, ""), hardline)
+		}
+	} else {
+		d = p.program(ast)
+	}
 	// Between the start or end of the document and a node, the program marks the other end.
 	switch {
 	case p.afterCursor != nil && p.beforeCursor == nil:

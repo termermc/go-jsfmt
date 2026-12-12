@@ -14,22 +14,7 @@ import (
 // printProgram formats a program with the printer, keeping its byte order mark and shebang,
 // and checks that the result means the same program.
 func printProgram(src []byte, ast *js.AST, opts Options, eol string, cursor, alignment int) ([]byte, int, error) {
-	popts := printer.Options{
-		PrintWidth:       opts.PrintWidth,
-		TabWidth:         opts.TabWidth,
-		UseTabs:          opts.UseTabs,
-		Newline:          eol,
-		SingleQuote:      opts.SingleQuote,
-		BracketSpacing:   opts.BracketSpacing,
-		ObjectWrapKeep:   opts.ObjectWrap == ObjectWrapPreserve,
-		Semi:             opts.Semi,
-		ArrowParensAvoid: opts.ArrowParens == ArrowParensAvoid,
-		TrailingComma:    string(opts.TrailingComma),
-		QuoteProps:       string(opts.QuoteProps),
-		CuriousTernaries: opts.TernaryStyle == TernaryStyleCurious,
-		OperatorAtStart:  opts.OperatorPosition == OperatorPositionStart,
-		Alignment:        alignment,
-	}
+	popts := printerOptions(opts, eol, alignment)
 	var out bytes.Buffer
 	body := src
 	if n := bomLen(src); n > 0 {
@@ -130,4 +115,24 @@ func commentTexts(ast *js.AST) []string {
 		out = append(out, strings.Join(lines, "\n"))
 	}
 	return out
+}
+
+// printerOptions returns the printer's options for opts.
+func printerOptions(opts Options, eol string, alignment int) printer.Options {
+	return printer.Options{
+		PrintWidth:       opts.PrintWidth,
+		TabWidth:         opts.TabWidth,
+		UseTabs:          opts.UseTabs,
+		Newline:          eol,
+		SingleQuote:      opts.SingleQuote,
+		BracketSpacing:   opts.BracketSpacing,
+		ObjectWrapKeep:   opts.ObjectWrap == ObjectWrapPreserve,
+		Semi:             opts.Semi,
+		ArrowParensAvoid: opts.ArrowParens == ArrowParensAvoid,
+		TrailingComma:    string(opts.TrailingComma),
+		QuoteProps:       string(opts.QuoteProps),
+		CuriousTernaries: opts.TernaryStyle == TernaryStyleCurious,
+		OperatorAtStart:  opts.OperatorPosition == OperatorPositionStart,
+		Alignment:        alignment,
+	}
 }

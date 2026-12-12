@@ -36,9 +36,14 @@ type Options struct {
 	// Write writes formatted output back to files that changed.
 	Write bool
 
-	// Extensions are the extensions of the files to format in directories. If nil, it is
-	// DefaultExtensions. Files given by path are formatted whatever their extension.
+	// Extensions are the extensions of the JavaScript files to format in directories. If nil,
+	// it is DefaultExtensions. Files given by path are formatted whatever their extension, in
+	// the language jsfmt.LanguageOf finds, or else as JavaScript.
 	Extensions []string
+
+	// JSON also formats the JSON, JSONC and JSON5 files found in directories, by the names and
+	// extensions jsfmt.LanguageOf knows.
+	JSON bool
 
 	// SkipDir reports whether to skip a directory found while walking. If nil, directories named
 	// node_modules or starting with a dot are skipped. Directories given by path are never skipped.
@@ -73,7 +78,8 @@ type Summary struct {
 }
 
 // Run formats the files at paths and in the directories at paths, walked recursively.
-// A file found more than once is formatted once. Errors with files, including paths that do not
+// A file found more than once is formatted once. Paths that .jsfmtignore files exclude (see
+// IgnoreFileName) are skipped without a result, whether given or found. Errors with files, including paths that do not
 // exist, are reported through OnResult and counted in the Summary; Run itself only returns an
 // error if opts are invalid or ctx is done.
 func Run(ctx context.Context, paths []string, opts Options) (Summary, error) {
@@ -156,6 +162,14 @@ func walk(ctx context.Context, paths []string, opts *Options, files chan<- strin
 			report(FileResult{Path: root, Err: err})
 			continue
 		}
+		start := root
+		if !info.IsDir() {
+			start = filepath.Dir(root)
+		}
+		ignoreFile := gitignore.NewFileMatcher(start, IgnoreFileName)
+		if ignoreFile.IgnoredPath(root, info.IsDir()) {
+			continue
+		}
 		if !info.IsDir() {
 			if !send(root) {
 				return
@@ -172,15 +186,18 @@ func walk(ctx context.Context, paths []string, opts *Options, files chan<- strin
 				return nil
 			}
 			if d.IsDir() {
-				if path != root && (opts.SkipDir(path, d) || ignore != nil && ignore.Ignored(path, true)) {
+				if path != root && (opts.SkipDir(path, d) || ignore != nil && ignore.Ignored(path, true) || ignoreFile.Ignored(path, true)) {
 					return filepath.SkipDir
 				}
 				return nil
 			}
-			if !d.Type().IsRegular() || !slices.Contains(opts.Extensions, filepath.Ext(path)) {
+			if !d.Type().IsRegular() {
 				return nil
 			}
-			if ignore != nil && ignore.Ignored(path, false) {
+			if !slices.Contains(opts.Extensions, filepath.Ext(path)) && !(opts.JSON && jsfmt.LanguageOf(path).IsJSON()) {
+				return nil
+			}
+			if ignore != nil && ignore.Ignored(path, false) || ignoreFile.Ignored(path, false) {
 				return nil
 			}
 			if !send(path) {
@@ -198,6 +215,19 @@ func defaultSkipDir(_ string, d fs.DirEntry) bool {
 	return d.Name() == "node_modules" || strings.HasPrefix(d.Name(), ".")
 }
 
+// IgnoreFileName is the name of the files that list paths not to format, in the syntax of
+// .gitignore files. Like .gitignore files, those from the root of the git repository down to a
+// file's directory apply; outside a repository, those from the root of the file system down.
+// Unlike .gitignore files, they apply to files and directories named as well as to what a walk
+// finds.
+const IgnoreFileName = ".jsfmtignore"
+
+// IsIgnored reports whether the .jsfmtignore files exclude the file at path, or one of its
+// parent directories.
+func IsIgnored(path string) bool {
+	return gitignore.NewFileMatcher(filepath.Dir(path), IgnoreFileName).IgnoredPath(path, false)
+}
+
 // formatFile reads, formats and possibly writes one file.
 func formatFile(path string, opts *Options) FileResult {
 	r := FileResult{Path: path}
@@ -209,7 +239,7 @@ func formatFile(path string, opts *Options) FileResult {
 	if r.Err != nil {
 		return r
 	}
-	r.Result, r.Err = jsfmt.FormatRequest(jsfmt.Request{Source: r.Source, Options: r.Options, Cursor: -1})
+	r.Result, r.Err = jsfmt.FormatRequest(jsfmt.Request{Source: r.Source, Options: r.Options, Language: languageOf(path), Cursor: -1})
 	if r.Err != nil {
 		return r
 	}
@@ -227,4 +257,13 @@ func writeFile(path string, data []byte) error {
 		return err
 	}
 	return os.WriteFile(path, data, info.Mode().Perm())
+}
+
+// languageOf returns the language of the file at path: the one jsfmt.LanguageOf finds, or else
+// JavaScript.
+func languageOf(path string) jsfmt.Language {
+	if l := jsfmt.LanguageOf(path); l != "" {
+		return l
+	}
+	return jsfmt.JavaScript
 }

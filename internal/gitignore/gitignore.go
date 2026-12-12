@@ -2,7 +2,8 @@
 // (https://git-scm.com/docs/gitignore): the .gitignore files from the repository root down to a
 // path's directory apply, deeper files after shallower ones, and the last pattern that matches
 // decides. $GIT_DIR/info/exclude applies before them all. The global excludes file
-// (core.excludesFile) is not read.
+// (core.excludesFile) is not read. Other ignore files with the same syntax, such as
+// .jsfmtignore, are read the same way.
 package gitignore
 
 import (
@@ -122,11 +123,12 @@ type file struct {
 	patterns []pattern
 }
 
-// Matcher reports the paths that .gitignore files exclude, under one directory. It caches the
-// files it reads, and is safe for concurrent use.
+// Matcher reports the paths that ignore files exclude, under one directory. It caches the files
+// it reads, and is safe for concurrent use.
 type Matcher struct {
-	base    string // the repository root, or the directory the Matcher was made for
-	exclude *file  // .git/info/exclude
+	name    string // the name of the ignore files, such as .gitignore
+	base    string // the repository root, or else the directory the files apply from
+	exclude *file  // .git/info/exclude, for .gitignore files
 
 	mu    sync.Mutex
 	files map[string]*file // by directory; nil if the directory has no .gitignore
@@ -136,15 +138,27 @@ type Matcher struct {
 // that dir is in apply, including those of dir's parent directories up to the repository root.
 // Outside a repository, the .gitignore files from dir down apply.
 func NewMatcher(dir string) *Matcher {
+	return newMatcher(dir, ".gitignore", false)
+}
+
+// NewFileMatcher returns a Matcher for paths under dir, for the ignore files named name, which
+// have the syntax of .gitignore files. The files of the git repository that dir is in apply,
+// from the repository root down. Outside a repository, those from the root of the file system
+// down apply, so that the file of a parent directory applies to a file named alone.
+func NewFileMatcher(dir, name string) *Matcher {
+	return newMatcher(dir, name, true)
+}
+
+func newMatcher(dir, name string, fromRoot bool) *Matcher {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
 		abs = dir
 	}
-	m := &Matcher{base: abs, files: map[string]*file{}}
+	m := &Matcher{name: name, base: abs, files: map[string]*file{}}
 	for d := abs; ; {
 		if info, err := os.Lstat(filepath.Join(d, ".git")); err == nil {
 			m.base = d
-			if info.IsDir() {
+			if info.IsDir() && name == ".gitignore" {
 				if data, err := os.ReadFile(filepath.Join(d, ".git", "info", "exclude")); err == nil {
 					m.exclude = &file{dir: d, patterns: parse(data)}
 				}
@@ -153,6 +167,9 @@ func NewMatcher(dir string) *Matcher {
 		}
 		parent := filepath.Dir(d)
 		if parent == d {
+			if fromRoot {
+				m.base = d
+			}
 			break
 		}
 		d = parent
@@ -160,9 +177,28 @@ func NewMatcher(dir string) *Matcher {
 	return m
 }
 
+// IgnoredPath reports whether the file or directory at path, or one of its parent directories,
+// is excluded. Paths outside the Matcher's directory are not excluded.
+func (m *Matcher) IgnoredPath(p string, isDir bool) bool {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return false
+	}
+	var parents []string
+	for d := filepath.Dir(abs); d != m.base && d != filepath.Dir(d); d = filepath.Dir(d) {
+		parents = append(parents, d)
+	}
+	for i := len(parents) - 1; i >= 0; i-- {
+		if m.Ignored(parents[i], true) {
+			return true
+		}
+	}
+	return m.Ignored(abs, isDir)
+}
+
 // Ignored reports whether the file or directory at path is excluded. It does not consider
-// whether a parent directory of path is excluded: a walk skips excluded directories instead.
-// Paths outside the Matcher's directory are not excluded.
+// whether a parent directory of path is excluded: a walk skips excluded directories instead,
+// and IgnoredPath checks them. Paths outside the Matcher's directory are not excluded.
 func (m *Matcher) Ignored(p string, isDir bool) bool {
 	abs, err := filepath.Abs(p)
 	if err != nil {
@@ -185,8 +221,8 @@ func (m *Matcher) Ignored(p string, isDir bool) bool {
 	if m.exclude != nil {
 		apply(m.exclude, segments)
 	}
-	// The .gitignore files of the base directory and of each directory below it, down to the
-	// path's directory.
+	// The ignore files of the base directory and of each directory below it, down to the path's
+	// directory.
 	dir := m.base
 	for i := range segments {
 		if f := m.file(dir); f != nil {
@@ -197,13 +233,13 @@ func (m *Matcher) Ignored(p string, isDir bool) bool {
 	return ignored
 }
 
-// file returns the .gitignore file of dir, reading it the first time.
+// file returns the ignore file of dir, reading it the first time.
 func (m *Matcher) file(dir string) *file {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	f, ok := m.files[dir]
 	if !ok {
-		if data, err := os.ReadFile(filepath.Join(dir, ".gitignore")); err == nil {
+		if data, err := os.ReadFile(filepath.Join(dir, m.name)); err == nil {
 			f = &file{dir: dir, patterns: parse(data)}
 		}
 		m.files[dir] = f

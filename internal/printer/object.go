@@ -160,7 +160,14 @@ func (p *printer) key(name *js.PropertyName, siblings []*js.PropertyName, import
 	if name.IsComputed() {
 		return cat(txt("["), p.print(name.Computed, "key"), txt("]"))
 	}
-	return p.withComments(&name.Literal, p.markCursor(&name.Literal, p.keyText(name, siblings, importAttribute)))
+	lit := &name.Literal
+	d := p.keyText(name, siblings, importAttribute)
+	// Prettier prints a key it quotes or unquotes without its print function, which marks the
+	// cursor.
+	if !p.shouldQuoteKey(lit, siblings) && !p.shouldUnquoteKey(lit, siblings, importAttribute) {
+		d = p.markCursor(lit, d)
+	}
+	return p.withComments(lit, d)
 }
 
 func (p *printer) keyText(name *js.PropertyName, siblings []*js.PropertyName, importAttribute bool) doc.Doc {
@@ -171,7 +178,7 @@ func (p *printer) keyText(name *js.PropertyName, siblings []*js.PropertyName, im
 		if isNumberToken(lit.TokenType) {
 			value = printNumber(raw)
 		}
-		return txt(p.str(strconv.Quote(value)))
+		return literalText(p.str(strconv.Quote(value)))
 	}
 	if p.shouldUnquoteKey(lit, siblings, importAttribute) {
 		value := raw[1 : len(raw)-1]
@@ -182,7 +189,7 @@ func (p *printer) keyText(name *js.PropertyName, siblings []*js.PropertyName, im
 	}
 	switch {
 	case lit.TokenType == js.StringToken:
-		return txt(p.str(raw))
+		return literalText(p.str(raw))
 	case isNumberToken(lit.TokenType):
 		return txt(p.literal(lit))
 	}
@@ -190,10 +197,22 @@ func (p *printer) keyText(name *js.PropertyName, siblings []*js.PropertyName, im
 }
 
 func (p *printer) shouldQuoteKey(lit *js.LiteralExpr, siblings []*js.PropertyName) bool {
+	if p.jsonQuotes() {
+		return isKeySafeToQuote(lit)
+	}
 	return p.opts.QuoteProps == "consistent" && p.siblingsRequireQuotes(siblings) && isKeySafeToQuote(lit)
 }
 
+// jsonQuotes reports whether keys are always quoted, and strings in double quotes, as JSON
+// requires.
+func (p *printer) jsonQuotes() bool {
+	return p.opts.JSON == JSON || p.opts.JSON == JSONC || p.opts.JSON == JSONStringify
+}
+
 func (p *printer) shouldUnquoteKey(lit *js.LiteralExpr, siblings []*js.PropertyName, importAttribute bool) bool {
+	if p.jsonQuotes() {
+		return false
+	}
 	switch p.opts.QuoteProps {
 	case "as-needed":
 	case "consistent":
@@ -203,12 +222,12 @@ func (p *printer) shouldUnquoteKey(lit *js.LiteralExpr, siblings []*js.PropertyN
 	default:
 		return false
 	}
-	return isKeySafeToUnquote(lit, importAttribute)
+	return p.isKeySafeToUnquote(lit, importAttribute)
 }
 
 func (p *printer) siblingsRequireQuotes(siblings []*js.PropertyName) bool {
 	for _, s := range siblings {
-		if !s.IsComputed() && s.Literal.TokenType == js.StringToken && !isKeySafeToUnquote(&s.Literal, false) {
+		if !s.IsComputed() && s.Literal.TokenType == js.StringToken && !p.isKeySafeToUnquote(&s.Literal, false) {
 			return true
 		}
 	}
@@ -226,7 +245,7 @@ func isKeySafeToQuote(lit *js.LiteralExpr) bool {
 	return isSimpleNumber(printed) && jsNumberString(printed) == printed
 }
 
-func isKeySafeToUnquote(lit *js.LiteralExpr, importAttribute bool) bool {
+func (p *printer) isKeySafeToUnquote(lit *js.LiteralExpr, importAttribute bool) bool {
 	if lit.TokenType != js.StringToken {
 		return false
 	}
@@ -238,7 +257,8 @@ func isKeySafeToUnquote(lit *js.LiteralExpr, importAttribute bool) bool {
 	if isES5IdentifierName(value) {
 		return true
 	}
-	return !importAttribute && isSimpleNumber(value) && jsNumberString(value) == value
+	// Numbers only in JavaScript: JSON5 has no number keys.
+	return p.opts.JSON == "" && !importAttribute && isSimpleNumber(value) && jsNumberString(value) == value
 }
 
 // isSimpleNumber reports whether s is digits, optionally with a fraction.

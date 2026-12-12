@@ -4,11 +4,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"sync"
 
 	"pkg.termer.net/jsfmt"
+	"pkg.termer.net/jsfmt/internal/editorconfig"
 )
 
 // ResolverOptions configure a Resolver.
@@ -37,6 +37,8 @@ type Resolver struct {
 	dirs  map[string]*lazy[*dirRules]
 	ec    map[string]*lazy[*ecFile]
 	jsons map[string]*lazy[*jsonRules]
+
+	shadowed sync.Map // directories whose jsfmt.json was reported as ignored
 }
 
 // dirRules are the rules that apply to the files in one directory, collected once.
@@ -53,7 +55,7 @@ type jsonRules struct {
 }
 
 type overrideRule struct {
-	include, exclude []*regexp.Regexp
+	include, exclude []*editorconfig.Glob
 	settings         Settings
 }
 
@@ -152,9 +154,11 @@ func (r *Resolver) dirRules(dir string) (*dirRules, error) {
 			rules.json = j
 		} else {
 			for d := dir; ; d = filepath.Dir(d) {
-				path, err := configFileIn(d)
-				if err != nil {
-					return nil, err
+				path, shadowed := configFileIn(d)
+				if shadowed != "" && r.opts.Warn != nil {
+					if _, done := r.shadowed.LoadOrStore(d, true); !done {
+						r.opts.Warn(fmt.Errorf("%s is ignored because %s exists", shadowed, FileNameJSON5))
+					}
 				}
 				if path != "" {
 					j, err := r.jsonFile(path)
@@ -183,22 +187,23 @@ func (r *Resolver) editorconfig(dir string) (*ecFile, error) {
 	})
 }
 
-// configFileIn returns the path of the jsfmt.json or jsfmt.json5 in dir, or "" if it has neither.
-func configFileIn(dir string) (string, error) {
-	var found []string
-	for _, name := range []string{FileName, FileNameJSON5} {
-		path := filepath.Join(dir, name)
-		if _, err := os.Stat(path); err == nil {
-			found = append(found, path)
-		}
+// configFileIn returns the path of the configuration file in dir: its jsfmt.json5, or else its
+// jsfmt.json, or "" if it has neither. shadowed is the path of a jsfmt.json that the
+// jsfmt.json5 hides, or "".
+func configFileIn(dir string) (path, shadowed string) {
+	json5 := filepath.Join(dir, FileNameJSON5)
+	json := filepath.Join(dir, FileName)
+	_, err5 := os.Stat(json5)
+	_, err := os.Stat(json)
+	switch {
+	case err5 == nil && err == nil:
+		return json5, json
+	case err5 == nil:
+		return json5, ""
+	case err == nil:
+		return json, ""
 	}
-	switch len(found) {
-	case 0:
-		return "", nil
-	case 1:
-		return found[0], nil
-	}
-	return "", fmt.Errorf("%s: both %s and %s exist; remove one", dir, FileName, FileNameJSON5)
+	return "", ""
 }
 
 func (r *Resolver) jsonFile(path string) (*jsonRules, error) {
@@ -233,8 +238,8 @@ func get[T any](r *Resolver, m map[string]*lazy[T], key string, f func() (T, err
 	return l.v, l.err
 }
 
-func mustCompile(patterns Patterns) []*regexp.Regexp {
-	var res []*regexp.Regexp
+func mustCompile(patterns Patterns) []*editorconfig.Glob {
+	var res []*editorconfig.Glob
 	for _, p := range patterns {
 		re, err := compilePattern(p)
 		if err != nil {
@@ -245,7 +250,7 @@ func mustCompile(patterns Patterns) []*regexp.Regexp {
 	return res
 }
 
-func matchAny(res []*regexp.Regexp, rel string) bool {
+func matchAny(res []*editorconfig.Glob, rel string) bool {
 	for _, re := range res {
 		if re.MatchString(rel) {
 			return true
